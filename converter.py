@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from threading import Lock
 from typing import Callable
+from uuid import uuid4
 
 import rawpy
 from PIL import Image
@@ -85,14 +86,7 @@ def convert_arw_to_jpg(input_path: Path, output_path: Path, quality: int = 100) 
         )
 
     image = Image.fromarray(rgb)
-    image.save(
-        output_path,
-        format="JPEG",
-        quality=quality,
-        subsampling=0,
-        optimize=True,
-        progressive=True,
-    )
+    _save_jpeg_with_fallback(image, output_path, quality=quality)
 
     return output_path
 
@@ -176,3 +170,24 @@ def _increment_output_path(path: Path) -> Path:
         return parent / f"{base}-{int(index_text) + 1}{path.suffix}"
 
     return parent / f"{stem}-1{path.suffix}"
+
+
+def _save_jpeg_with_fallback(image: Image.Image, output_path: Path, quality: int) -> None:
+    temp_path = output_path.with_name(f".{output_path.stem}.{uuid4().hex}.tmp{output_path.suffix}")
+    save_attempts = (
+        {"quality": quality, "subsampling": 0, "optimize": True, "progressive": True},
+        {"quality": quality, "subsampling": 0},
+    )
+    last_error: Exception | None = None
+
+    for options in save_attempts:
+        try:
+            image.save(temp_path, format="JPEG", **options)
+            os.replace(temp_path, output_path)
+            return
+        except OSError as exc:
+            last_error = exc
+            temp_path.unlink(missing_ok=True)
+
+    if last_error is not None:
+        raise last_error

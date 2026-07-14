@@ -2,7 +2,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from converter import convert_batch, discover_arw_files, make_output_path
+from converter import convert_batch, discover_arw_files, make_output_path, _save_jpeg_with_fallback
 
 
 class ConverterTests(unittest.TestCase):
@@ -51,6 +51,30 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(result.succeeded, 0)
         self.assertEqual(result.failed, 1)
         self.assertIn("Expected an ARW file", result.results[0].error or "")
+
+    def test_jpeg_save_falls_back_when_optimized_progressive_save_fails(self) -> None:
+        class FakeImage:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, object]] = []
+
+            def save(self, path: Path, format: str, **options: object) -> None:
+                self.calls.append(options)
+                if len(self.calls) == 1:
+                    raise OSError("broken data stream when writing image file")
+                Path(path).write_bytes(b"jpg")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output_path = Path(tmp) / "photo.jpg"
+            fake_image = FakeImage()
+
+            _save_jpeg_with_fallback(fake_image, output_path, quality=100)  # type: ignore[arg-type]
+            self.assertTrue(output_path.exists())
+
+        self.assertEqual(len(fake_image.calls), 2)
+        self.assertEqual(fake_image.calls[0]["optimize"], True)
+        self.assertEqual(fake_image.calls[0]["progressive"], True)
+        self.assertNotIn("optimize", fake_image.calls[1])
+        self.assertNotIn("progressive", fake_image.calls[1])
 
 
 if __name__ == "__main__":

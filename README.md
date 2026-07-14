@@ -23,4 +23,4 @@ dist\ARW to JPG Converter\ARW to JPG Converter.exe
 
 ## Quality Note
 
-JPEG is lossy, so it cannot preserve all RAW sensor data. This app uses maximum practical JPEG settings: full-size demosaic, camera white balance, sRGB output, quality `100`, 4:4:4 chroma subsampling, optimized progressive JPG.
+JPEG is lossy, so it cannot preserve all RAW sensor data. This app uses maximum practical JPEG settings: full-size demosaic, camera white balance, sRGB output, quality `100`, 4:4:4 chroma subsampling, optimized progressive JPG. If Pillow cannot write the optimized/progressive variant for a specific image, the app retries as a baseline quality-100 JPG.

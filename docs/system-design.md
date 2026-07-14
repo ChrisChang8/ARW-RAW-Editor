@@ -34,6 +34,7 @@ RAW image data cannot be fully retained in JPG because JPG is a lossy format. Th
 - JPEG quality `100`.
 - Chroma subsampling `0` for 4:4:4 color resolution.
 - Optimized progressive JPG.
+- If Pillow fails while writing optimized/progressive quality-100 JPG, retry the same quality and 4:4:4 chroma settings as a baseline JPG. This handles files that decode correctly but trigger a Pillow encoder error such as `broken data stream when writing image file`.
 
 Metadata preservation is intentionally out of scope for v1.
 
