@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+import os
+from pathlib import Path
+from threading import Lock
+from typing import Callable
+
+import rawpy
+from PIL import Image
+
+
+ProgressCallback = Callable[["ConversionResult"], None]
+
+
+@dataclass(frozen=True)
+class ConversionResult:
+    input_path: Path
+    output_path: Path | None
+    success: bool
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class BatchResult:
+    total: int
+    succeeded: int
+    failed: int
+    results: tuple[ConversionResult, ...]
+
+
+def discover_arw_files(path: Path) -> list[Path]:
+    """Return ARW files directly in a folder, or the file itself if it is ARW."""
+    path = Path(path)
+
+    if path.is_file():
+        return [path] if path.suffix.lower() == ".arw" else []
+
+    if not path.is_dir():
+        raise FileNotFoundError(path)
+
+    return sorted(
+        (entry for entry in path.iterdir() if entry.is_file() and entry.suffix.lower() == ".arw"),
+        key=lambda item: item.name.lower(),
+    )
+
+
+def make_output_path(input_path: Path, export_dir: Path) -> Path:
+    """Create a non-overwriting JPG path for one input file."""
+    export_dir = Path(export_dir)
+    candidate = export_dir / f"{Path(input_path).stem}.jpg"
+
+    if not candidate.exists():
+        return candidate
+
+    index = 1
+    while True:
+        candidate = export_dir / f"{Path(input_path).stem}-{index}.jpg"
+        if not candidate.exists():
+            return candidate
+        index += 1
+
+
+def convert_arw_to_jpg(input_path: Path, output_path: Path, quality: int = 100) -> Path:
+    input_path = Path(input_path)
+    output_path = Path(output_path)
+
+    if input_path.suffix.lower() != ".arw":
+        raise ValueError(f"Expected an ARW file, received: {input_path}")
+
+    if not input_path.is_file():
+        raise FileNotFoundError(input_path)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with rawpy.imread(str(input_path)) as raw:
+        rgb = raw.postprocess(
+            use_camera_wb=True,
+            use_auto_wb=False,
+            half_size=False,
+            no_auto_bright=False,
+            output_color=rawpy.ColorSpace.sRGB,  # pyright: ignore[reportPrivateImportUsage]
+            output_bps=8,
+        )
+
+    image = Image.fromarray(rgb)
+    image.save(
+        output_path,
+        format="JPEG",
+        quality=quality,
+        subsampling=0,
+        optimize=True,
+        progressive=True,
+    )
+
+    return output_path
+
+
+def convert_batch(
+    inputs: list[Path],
+    export_dir: Path,
+    progress_callback: ProgressCallback | None = None,
+    quality: int = 100,
+    max_workers: int | None = None,
+) -> BatchResult:
+    export_dir = Path(export_dir)
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    planned_outputs = _plan_output_paths(inputs, export_dir)
+    worker_count = max_workers or min(4, max(1, (os.cpu_count() or 1) - 1))
+    worker_count = min(worker_count, max(1, len(inputs)))
+    results: list[ConversionResult] = []
+    results_lock = Lock()
+
+    def run_one(input_path: Path, output_path: Path) -> ConversionResult:
+        try:
+            created_path = convert_arw_to_jpg(input_path, output_path, quality=quality)
+            return ConversionResult(input_path=input_path, output_path=created_path, success=True)
+        except Exception as exc:  # noqa: BLE001 - batch conversion should continue per file.
+            return ConversionResult(
+                input_path=input_path,
+                output_path=output_path,
+                success=False,
+                error=str(exc),
+            )
+
+    if not inputs:
+        return BatchResult(total=0, succeeded=0, failed=0, results=())
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [
+            executor.submit(run_one, input_path, output_path)
+            for input_path, output_path in planned_outputs
+        ]
+
+        for future in as_completed(futures):
+            result = future.result()
+            with results_lock:
+                results.append(result)
+            if progress_callback is not None:
+                progress_callback(result)
+
+    ordered_results = tuple(sorted(results, key=lambda item: str(item.input_path).lower()))
+    succeeded = sum(1 for result in ordered_results if result.success)
+    failed = len(ordered_results) - succeeded
+
+    return BatchResult(
+        total=len(ordered_results),
+        succeeded=succeeded,
+        failed=failed,
+        results=ordered_results,
+    )
+
+
+def _plan_output_paths(inputs: list[Path], export_dir: Path) -> list[tuple[Path, Path]]:
+    reserved: set[Path] = set()
+    planned: list[tuple[Path, Path]] = []
+
+    for input_path in inputs:
+        output_path = make_output_path(input_path, export_dir)
+        while output_path in reserved:
+            output_path = _increment_output_path(output_path)
+        reserved.add(output_path)
+        planned.append((Path(input_path), output_path))
+
+    return planned
+
+
+def _increment_output_path(path: Path) -> Path:
+    stem = path.stem
+    parent = path.parent
+
+    if "-" in stem and stem.rsplit("-", 1)[1].isdigit():
+        base, index_text = stem.rsplit("-", 1)
+        return parent / f"{base}-{int(index_text) + 1}{path.suffix}"
+
+    return parent / f"{stem}-1{path.suffix}"

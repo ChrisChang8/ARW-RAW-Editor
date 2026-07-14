@@ -1,0 +1,26 @@
+# ARW to JPG Converter
+
+A small Windows desktop app for converting Sony `.ARW` RAW files to maximum-quality JPG exports.
+
+## Run Locally
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe main.py
+```
+
+## Build the EXE
+
+```powershell
+.\build.ps1
+```
+
+The packaged app will be created at:
+
+```text
+dist\ARW to JPG Converter\ARW to JPG Converter.exe
+```
+
+## Quality Note
+
+JPEG is lossy, so it cannot preserve all RAW sensor data. This app uses maximum practical JPEG settings: full-size demosaic, camera white balance, sRGB output, quality `100`, 4:4:4 chroma subsampling, optimized progressive JPG.
