@@ -1,21 +1,21 @@
-# ARW to JPG Converter
+# ARW RAW Editor
 
-A small Windows desktop app for converting Sony `.ARW` RAW files to maximum-quality JPG exports.
+A small Windows desktop app for previewing, non-destructively editing, comparing, and exporting Sony `.ARW` RAW files to maximum-quality JPGs.
 
 ## Workflow Notes
 
-- Choose the ARW source from the first step card's dropdown. It can open either the file picker or folder picker, and after selection it displays the number of ARW files ready while remaining usable for changing the source again.
-- Use the progress header dropdown to choose the conversion scope: `ALL files`, `Recent 50`, `Recent 25`, `Recent 10`, or `Recent 5`. Recent modes use filesystem modified time, newest first, and keep scanning older ARWs until they find the requested number that still need JPG exports.
+- Use the `Files` panel to load ARWs, choose an export folder, and export checked files or all loaded files.
+- Use the checkbox beside each filename to choose files for **Export Selected**.
+- Use the center preview to inspect one image at a time and the right edit panel to adjust non-destructive settings.
+- Use the compact edit controls for undo, redo, and side-by-side compare.
 - If the expected JPG already exists in the export folder, the app treats that ARW as already converted and skips it instead of creating duplicate `-1` or `-2` files.
-- When conversion starts, the app validates that the selected ARW files and export folder still exist. If any source file or the export folder disappeared, conversion stops before worker threads start and shows an error.
-- During conversion, use **Stop** to request a clean cancellation. Active conversions finish, queued files are cancelled, and completed/skipped/failed/cancelled counts stay visible in the summary.
-- After a completed or cancelled run, the step highlight resets to a subdued completed/cancelled state until the source or export folder changes.
+- During export, use **Stop** to request a clean cancellation. Active conversions finish, queued files are cancelled, and completed/skipped/failed/cancelled counts stay visible in the summary.
 
 ## Run Locally
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe main.py
+.\.venv\Scripts\python.exe -m raw_editor
 ```
 
 ## Build the EXE
@@ -27,7 +27,7 @@ A small Windows desktop app for converting Sony `.ARW` RAW files to maximum-qual
 The packaged app will be created at:
 
 ```text
-dist\ARW to JPG Converter\ARW to JPG Converter.exe
+dist\ARW RAW Editor\ARW RAW Editor.exe
 ```
 
 ## Quality Note

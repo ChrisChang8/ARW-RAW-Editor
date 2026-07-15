@@ -1,0 +1,740 @@
+from __future__ import annotations
+
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Event, Thread
+import tkinter as tk
+from tkinter import filedialog, messagebox
+
+import customtkinter as ctk
+from PIL import Image, ImageTk
+
+from raw_editor.domain import EditHistory, EditSettings
+from raw_editor.export import BatchResult, ConversionResult, convert_batch, discover_arw_files
+from raw_editor.imaging import render_preview
+from raw_editor.ui.controls import SLIDERS, SliderSpec, format_value, icon_button, panel_button
+from raw_editor.ui.design import COLORS, RADIUS, font
+
+
+PREVIEW_SIZE = (1100, 760)
+PREVIEW_DEBOUNCE_MS = 250
+HISTORY_DEBOUNCE_MS = 550
+
+
+class RawEditorApp(ctk.CTk):
+    def __init__(self) -> None:
+        super().__init__()
+
+        self.title("ARW RAW Editor")
+        self.geometry("1280x820")
+        self.minsize(1120, 700)
+        self.configure(fg_color=COLORS["bg"])
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        self.selected_files: list[Path] = []
+        self.active_file: Path | None = None
+        self.export_dir: Path | None = None
+        self.histories: dict[Path, EditHistory] = {}
+        self.clipboard_settings: EditSettings | None = None
+        self.compare_enabled = False
+
+        self.preview_queue: Queue[tuple[int, Path, Image.Image, Image.Image | None, str | None]] = Queue()
+        self.export_queue: Queue[ConversionResult | tuple[str, object]] = Queue()
+        self.cancel_event = Event()
+        self.preview_generation = 0
+        self.preview_after_id: str | None = None
+        self.history_after_id: str | None = None
+        self.pending_history_base: EditSettings | None = None
+        self.preview_photo: ImageTk.PhotoImage | None = None
+        self.compare_left_photo: ImageTk.PhotoImage | None = None
+        self.compare_right_photo: ImageTk.PhotoImage | None = None
+        self.export_total = 0
+        self.export_done = 0
+        self.controls_enabled = True
+        self.syncing_controls = False
+
+        self.file_rows: dict[Path, ctk.CTkFrame] = {}
+        self.file_buttons: dict[Path, ctk.CTkButton] = {}
+        self.file_export_vars: dict[Path, tk.BooleanVar] = {}
+        self.slider_widgets: dict[str, ctk.CTkSlider] = {}
+        self.entry_widgets: dict[str, ctk.CTkEntry] = {}
+        self.entry_vars: dict[str, tk.StringVar] = {}
+
+        self._build_ui()
+        self._set_empty_state()
+        self.after(100, self._process_queues)
+
+    def _build_ui(self) -> None:
+        self.grid_rowconfigure(1, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+
+        title = ctk.CTkLabel(self, text="ARW RAW Editor", font=font(24, "bold"), text_color=COLORS["text"])
+        title.grid(row=0, column=0, padx=18, pady=(14, 8), sticky="w")
+        self._build_workspace(self)
+
+    def _build_workspace(self, parent: ctk.CTkFrame) -> None:
+        workspace = ctk.CTkFrame(parent, fg_color=COLORS["bg"], corner_radius=0)
+        workspace.grid(row=1, column=0, padx=14, pady=(0, 14), sticky="nsew")
+        workspace.grid_rowconfigure(0, weight=1)
+        workspace.grid_columnconfigure(1, weight=1)
+
+        self.file_panel = ctk.CTkFrame(workspace, width=280, fg_color=COLORS["panel"], corner_radius=RADIUS["section"])
+        self.file_panel.grid(row=0, column=0, padx=(0, 12), sticky="nsew")
+        self.file_panel.grid_propagate(False)
+        self.file_panel.grid_columnconfigure(0, weight=1)
+        self.file_panel.grid_rowconfigure(1, weight=1)
+        file_header = ctk.CTkFrame(self.file_panel, fg_color="transparent")
+        file_header.grid(row=0, column=0, padx=14, pady=(14, 8), sticky="ew")
+        file_header.grid_columnconfigure(0, weight=1)
+        self.files_title = ctk.CTkLabel(file_header, text="Files (0)", font=font(16, "bold"), text_color=COLORS["text"])
+        self.files_title.grid(
+            row=0, column=0, sticky="w"
+        )
+        self.source_button = icon_button(file_header, "+", self._select_source)
+        self.source_button.grid(row=0, column=1, sticky="e")
+        self.file_list = ctk.CTkScrollableFrame(self.file_panel, fg_color="transparent", width=260, height=360)
+        self.file_list.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="nsew")
+        self._build_file_export_controls()
+
+        self.preview_panel = ctk.CTkFrame(workspace, fg_color=COLORS["panel_soft"], corner_radius=RADIUS["section"])
+        self.preview_panel.grid(row=0, column=1, sticky="nsew")
+        self.preview_panel.grid_rowconfigure(1, weight=1)
+        self.preview_panel.grid_columnconfigure(0, weight=1)
+        self.preview_title = ctk.CTkLabel(
+            self.preview_panel,
+            text="No ARW selected",
+            font=font(15, "bold"),
+            text_color=COLORS["text"],
+        )
+        self.preview_title.grid(row=0, column=0, padx=18, pady=(14, 8), sticky="w")
+        self.preview_area = ctk.CTkFrame(self.preview_panel, fg_color=COLORS["log_bg"], corner_radius=RADIUS["log"])
+        self.preview_area.grid(row=1, column=0, padx=14, pady=(0, 14), sticky="nsew")
+        self.preview_area.grid_rowconfigure(0, weight=1)
+        self.preview_area.grid_columnconfigure(0, weight=1)
+
+        self.edit_panel = ctk.CTkScrollableFrame(
+            workspace,
+            width=310,
+            fg_color=COLORS["panel"],
+            corner_radius=RADIUS["section"],
+        )
+        self.edit_panel.grid(row=0, column=2, padx=(12, 0), sticky="nsew")
+        self.edit_panel.grid_columnconfigure(0, weight=1)
+        self._build_edit_controls()
+
+    def _build_file_export_controls(self) -> None:
+        export_box = ctk.CTkFrame(self.file_panel, fg_color=COLORS["panel_soft"], corner_radius=RADIUS["log"])
+        export_box.grid(row=2, column=0, padx=8, pady=(0, 8), sticky="ew")
+        export_box.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(export_box, text="Export", font=font(14, "bold"), text_color=COLORS["text"]).grid(
+            row=0, column=0, padx=10, pady=(10, 4), sticky="w"
+        )
+        self.export_folder_button = panel_button(export_box, "Export Folder", self._select_export_folder)
+        self.export_folder_button.grid(row=1, column=0, padx=10, pady=4, sticky="ew")
+        self.export_folder_label = ctk.CTkLabel(
+            export_box,
+            text="No export folder",
+            font=font(12),
+            text_color=COLORS["muted"],
+            anchor="w",
+            wraplength=220,
+        )
+        self.export_folder_label.grid(row=2, column=0, padx=10, pady=(0, 8), sticky="ew")
+
+        self.export_selected_button = panel_button(export_box, "Export Selected", self._export_selected)
+        self.export_selected_button.grid(row=3, column=0, padx=10, pady=4, sticky="ew")
+        self.export_all_button = panel_button(export_box, "Export All", self._export_all)
+        self.export_all_button.grid(row=4, column=0, padx=10, pady=4, sticky="ew")
+        self.stop_button = panel_button(export_box, "Stop", self._request_stop)
+        self.stop_button.grid(row=5, column=0, padx=10, pady=4, sticky="ew")
+
+        self.status_label = ctk.CTkLabel(
+            export_box,
+            text="",
+            font=font(12),
+            text_color=COLORS["muted"],
+            anchor="w",
+            wraplength=220,
+        )
+        self.status_label.grid(row=6, column=0, padx=10, pady=(8, 4), sticky="ew")
+        self.progress_bar = ctk.CTkProgressBar(export_box, height=7, progress_color=COLORS["progress_fill"])
+        self.progress_bar.grid(row=7, column=0, padx=10, pady=(0, 10), sticky="ew")
+        self.progress_bar.set(0)
+
+    def _build_edit_controls(self) -> None:
+        edit_header = ctk.CTkFrame(self.edit_panel, fg_color="transparent")
+        edit_header.grid(row=0, column=0, padx=14, pady=(14, 10), sticky="ew")
+        edit_header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(edit_header, text="Edit", font=font(18, "bold"), text_color=COLORS["text"]).grid(
+            row=0, column=0, sticky="w"
+        )
+        self.undo_button = icon_button(edit_header, "↶", self._undo)
+        self.undo_button.grid(row=0, column=1, padx=(4, 0), sticky="e")
+        self.redo_button = icon_button(edit_header, "↷", self._redo)
+        self.redo_button.grid(row=0, column=2, padx=(4, 0), sticky="e")
+        self.compare_button = icon_button(edit_header, "A/B", self._toggle_compare)
+        self.compare_button.grid(row=0, column=3, padx=(4, 0), sticky="e")
+
+        self.wb_menu = self._option_row("White Balance", 1, ["camera", "auto", "custom"], self._set_white_balance)
+        self.nr_menu = self._option_row("Noise Reduction", 2, ["off", "light", "medium"], self._set_noise_reduction)
+
+        for index, spec in enumerate(SLIDERS, start=3):
+            self._slider_row(index, spec)
+
+        row = len(SLIDERS) + 4
+        self.reset_button = panel_button(self.edit_panel, "Reset Current", self._reset_current)
+        self.reset_button.grid(row=row, column=0, padx=14, pady=(18, 6), sticky="ew")
+        self.reset_all_button = panel_button(self.edit_panel, "Reset All", self._reset_all)
+        self.reset_all_button.grid(row=row + 1, column=0, padx=14, pady=6, sticky="ew")
+        self.copy_button = panel_button(self.edit_panel, "Copy Settings", self._copy_settings)
+        self.copy_button.grid(row=row + 2, column=0, padx=14, pady=6, sticky="ew")
+        self.paste_button = panel_button(self.edit_panel, "Paste To Selected", self._paste_settings)
+        self.paste_button.grid(row=row + 3, column=0, padx=14, pady=(6, 18), sticky="ew")
+
+    def _option_row(self, label: str, row: int, values: list[str], command: object) -> ctk.CTkOptionMenu:
+        container = ctk.CTkFrame(self.edit_panel, fg_color="transparent")
+        container.grid(row=row, column=0, padx=14, pady=6, sticky="ew")
+        container.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(container, text=label, font=font(13, "bold"), text_color=COLORS["muted"]).grid(
+            row=0, column=0, sticky="w"
+        )
+        menu = ctk.CTkOptionMenu(
+            container,
+            values=values,
+            command=command,
+            width=130,
+            height=30,
+            fg_color=COLORS["card"],
+            button_color=COLORS["panel_soft"],
+            button_hover_color=COLORS["panel_hover"],
+            dropdown_fg_color=COLORS["card"],
+            dropdown_hover_color=COLORS["panel_hover"],
+            text_color=COLORS["text"],
+        )
+        menu.grid(row=0, column=1, sticky="e")
+        return menu
+
+    def _slider_row(self, row: int, spec: SliderSpec) -> None:
+        container = ctk.CTkFrame(self.edit_panel, fg_color="transparent")
+        container.grid(row=row, column=0, padx=14, pady=7, sticky="ew")
+        container.grid_columnconfigure(0, weight=1)
+
+        header = ctk.CTkFrame(container, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew")
+        header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(header, text=spec.label, font=font(13, "bold"), text_color=COLORS["muted"]).grid(
+            row=0, column=0, sticky="w"
+        )
+        value_var = tk.StringVar(value="")
+        entry = ctk.CTkEntry(
+            header,
+            textvariable=value_var,
+            width=64,
+            height=26,
+            justify="right",
+            fg_color=COLORS["log_bg"],
+            border_color=COLORS["border"],
+            text_color=COLORS["text"],
+        )
+        entry.grid(row=0, column=1, sticky="e")
+        entry.bind("<Return>", lambda _event, key=spec.key: self._commit_entry_value(key))
+        entry.bind("<FocusOut>", lambda _event, key=spec.key: self._commit_entry_value(key))
+
+        slider = ctk.CTkSlider(
+            container,
+            from_=spec.minimum,
+            to=spec.maximum,
+            command=lambda value, key=spec.key: self._slider_changed(key, float(value)),
+            progress_color=COLORS["progress_fill"],
+            button_color=COLORS["text"],
+            button_hover_color=COLORS["muted"],
+            fg_color=COLORS["progress_track"],
+        )
+        slider.grid(row=1, column=0, pady=(6, 0), sticky="ew")
+        self.slider_widgets[spec.key] = slider
+        self.entry_widgets[spec.key] = entry
+        self.entry_vars[spec.key] = value_var
+
+    def _select_source(self) -> None:
+        choice = messagebox.askyesno("Choose ARW source", "Select a folder?\n\nChoose No to select individual files.")
+        if choice:
+            folder = filedialog.askdirectory(title="Select folder containing ARW files")
+            if not folder:
+                return
+            try:
+                files = discover_arw_files(Path(folder))
+            except OSError as exc:
+                messagebox.showerror("Folder error", str(exc))
+                return
+        else:
+            filenames = filedialog.askopenfilenames(
+                title="Select ARW files",
+                filetypes=[("Sony RAW files", "*.arw *.ARW"), ("All files", "*.*")],
+            )
+            files = [Path(filename) for filename in filenames if Path(filename).suffix.lower() == ".arw"]
+
+        if not files:
+            messagebox.showinfo("No ARW files found", "No ARW files were selected.")
+            return
+
+        self.selected_files = files
+        self.histories = {path: self.histories.get(path, EditHistory()) for path in files}
+        self.file_export_vars = {path: self.file_export_vars.get(path, tk.BooleanVar(value=False)) for path in files}
+        self.active_file = files[0]
+        self._populate_file_list()
+        self._select_file(files[0])
+        self._write_status(f"{len(files)} ARW file{'s' if len(files) != 1 else ''} loaded.")
+
+    def _select_export_folder(self) -> None:
+        folder = filedialog.askdirectory(title="Select export folder")
+        if folder:
+            self.export_dir = Path(folder)
+            self.export_folder_label.configure(text=f"Folder: {self.export_dir.name}")
+            self._write_status(f"Ready: {self.export_dir.name}")
+            self._refresh_actions()
+
+    def _populate_file_list(self) -> None:
+        for child in self.file_list.winfo_children():
+            child.destroy()
+        self.file_rows.clear()
+        self.file_buttons.clear()
+        self.files_title.configure(text=f"Files ({len(self.selected_files)})")
+
+        for index, path in enumerate(self.selected_files):
+            row = ctk.CTkFrame(self.file_list, fg_color=COLORS["card"], corner_radius=8)
+            row.grid(row=index, column=0, pady=3, sticky="ew")
+            row.grid_columnconfigure(1, weight=1)
+            var = self.file_export_vars.setdefault(path, tk.BooleanVar(value=False))
+            checkbox = ctk.CTkCheckBox(
+                row,
+                text="",
+                variable=var,
+                command=self._refresh_actions,
+                width=22,
+                checkbox_width=16,
+                checkbox_height=16,
+                border_color=COLORS["muted"],
+                fg_color=COLORS["file_selected"],
+                hover_color=COLORS["file_selected_hover"],
+                checkmark_color=COLORS["file_selected_text"],
+                text_color=COLORS["text"],
+            )
+            checkbox.grid(row=0, column=0, padx=(8, 2), pady=4, sticky="w")
+            button = ctk.CTkButton(
+                row,
+                text=path.name,
+                command=lambda item=path: self._select_file(item),
+                height=34,
+                anchor="w",
+                corner_radius=6,
+                fg_color="transparent",
+                hover_color=COLORS["panel_hover"],
+                text_color=COLORS["text"],
+                font=font(12),
+            )
+            button.grid(row=0, column=1, padx=(0, 6), pady=2, sticky="ew")
+            self.file_rows[path] = row
+            self.file_buttons[path] = button
+        self.file_list.grid_columnconfigure(0, weight=1)
+
+    def _select_file(self, path: Path) -> None:
+        self._commit_pending_history()
+        self.active_file = path
+        self.preview_title.configure(text=path.name)
+        self._sync_controls_from_settings()
+        self._refresh_file_selection()
+        self._schedule_preview(immediate=True)
+
+    def _refresh_file_selection(self) -> None:
+        for path, row in self.file_rows.items():
+            active = path == self.active_file
+            row.configure(
+                fg_color=COLORS["card_active"] if active else COLORS["card"],
+                border_width=1 if active else 0,
+                border_color=COLORS["border_active"] if active else COLORS["border"],
+            )
+
+    def _get_history(self, path: Path | None = None) -> EditHistory | None:
+        target = path or self.active_file
+        if target is None:
+            return None
+        return self.histories.setdefault(target, EditHistory())
+
+    def _get_settings(self) -> EditSettings:
+        history = self._get_history()
+        return history.current if history else EditSettings()
+
+    def _slider_changed(self, key: str, value: float) -> None:
+        if self.syncing_controls:
+            return
+
+        spec = next(item for item in SLIDERS if item.key == key)
+        rounded = round(value / spec.step) * spec.step
+        rounded = round(rounded, 3)
+        self.entry_vars[key].set(format_value(rounded))
+        self._update_current_setting(key, rounded, commit=False)
+
+    def _commit_entry_value(self, key: str) -> None:
+        if self.syncing_controls:
+            return
+        try:
+            raw_value = float(self.entry_vars[key].get())
+        except ValueError:
+            self._sync_controls_from_settings()
+            return
+
+        spec = next(item for item in SLIDERS if item.key == key)
+        value = min(spec.maximum, max(spec.minimum, raw_value))
+        value = round(round(value / spec.step) * spec.step, 3)
+        self._update_current_setting(key, value, commit=True)
+
+    def _set_white_balance(self, value: str) -> None:
+        self._update_current_setting("white_balance", value, commit=True)
+
+    def _set_noise_reduction(self, value: str) -> None:
+        self._update_current_setting("noise_reduction", value, commit=True)
+
+    def _update_current_setting(self, key: str, value: object, commit: bool) -> None:
+        history = self._get_history()
+        if history is None:
+            return
+
+        if self.pending_history_base is None:
+            self.pending_history_base = history.current
+
+        new_settings = history.current.with_change(**{key: value})
+        history.replace_current(new_settings)
+        if key in self.slider_widgets and isinstance(value, float):
+            self.slider_widgets[key].set(value)
+            self.entry_vars[key].set(format_value(value))
+
+        self._schedule_preview()
+        if commit:
+            self._commit_pending_history()
+        else:
+            self._schedule_history_commit()
+        self._refresh_actions()
+
+    def _schedule_history_commit(self) -> None:
+        if self.history_after_id is not None:
+            self.after_cancel(self.history_after_id)
+        self.history_after_id = self.after(HISTORY_DEBOUNCE_MS, self._commit_pending_history)
+
+    def _commit_pending_history(self) -> None:
+        if self.history_after_id is not None:
+            self.after_cancel(self.history_after_id)
+            self.history_after_id = None
+        if self.pending_history_base is None:
+            return
+        history = self._get_history()
+        if history is None:
+            self.pending_history_base = None
+            return
+        current = history.current
+        history.replace_current(self.pending_history_base)
+        history.commit(current)
+        self.pending_history_base = None
+        self._refresh_actions()
+
+    def _undo(self) -> None:
+        history = self._get_history()
+        if history is None:
+            return
+        self._commit_pending_history()
+        history.undo()
+        self._sync_controls_from_settings()
+        self._schedule_preview(immediate=True)
+        self._refresh_actions()
+
+    def _redo(self) -> None:
+        history = self._get_history()
+        if history is None:
+            return
+        self._commit_pending_history()
+        history.redo()
+        self._sync_controls_from_settings()
+        self._schedule_preview(immediate=True)
+        self._refresh_actions()
+
+    def _toggle_compare(self) -> None:
+        self.compare_enabled = not self.compare_enabled
+        self.compare_button.configure(
+            fg_color=COLORS["border_done"] if self.compare_enabled else COLORS["card"],
+        )
+        self._schedule_preview(immediate=True)
+
+    def _reset_current(self) -> None:
+        history = self._get_history()
+        if history is None:
+            return
+        self._commit_pending_history()
+        history.commit(EditSettings())
+        self._sync_controls_from_settings()
+        self._schedule_preview(immediate=True)
+        self._refresh_actions()
+
+    def _reset_all(self) -> None:
+        self._commit_pending_history()
+        for history in self.histories.values():
+            history.commit(EditSettings())
+        self._sync_controls_from_settings()
+        self._schedule_preview(immediate=True)
+        self._refresh_actions()
+
+    def _copy_settings(self) -> None:
+        self.clipboard_settings = self._get_settings()
+        self._write_status("Copied settings from current file.")
+        self._refresh_actions()
+
+    def _paste_settings(self) -> None:
+        if self.clipboard_settings is None or self.active_file is None:
+            return
+        self._commit_pending_history()
+        history = self._get_history()
+        if history is not None:
+            history.commit(self.clipboard_settings)
+        self._sync_controls_from_settings()
+        self._schedule_preview(immediate=True)
+        self._write_status("Pasted settings to current file.")
+        self._refresh_actions()
+
+    def _sync_controls_from_settings(self) -> None:
+        settings = self._get_settings()
+        self.syncing_controls = True
+        try:
+            self.wb_menu.set(settings.white_balance)
+            self.nr_menu.set(settings.noise_reduction)
+            for spec in SLIDERS:
+                value = float(getattr(settings, spec.key))
+                self.slider_widgets[spec.key].set(value)
+                self.entry_vars[spec.key].set(format_value(value))
+        finally:
+            self.syncing_controls = False
+        self._refresh_actions()
+
+    def _schedule_preview(self, immediate: bool = False) -> None:
+        if self.preview_after_id is not None:
+            self.after_cancel(self.preview_after_id)
+            self.preview_after_id = None
+
+        if immediate:
+            self._start_preview_render()
+            return
+        self.preview_after_id = self.after(PREVIEW_DEBOUNCE_MS, self._start_preview_render)
+
+    def _start_preview_render(self) -> None:
+        self.preview_after_id = None
+        if self.active_file is None:
+            self._set_empty_state()
+            return
+
+        path = self.active_file
+        settings = self._get_settings()
+        compare_enabled = self.compare_enabled
+        preview_size = (PREVIEW_SIZE[0] // 2 - 40, PREVIEW_SIZE[1]) if compare_enabled else PREVIEW_SIZE
+        self.preview_generation += 1
+        generation = self.preview_generation
+        self._show_preview_message("Rendering preview...")
+
+        def worker() -> None:
+            try:
+                edited = render_preview(path, settings, preview_size).image
+                original = None
+                if compare_enabled:
+                    original = render_preview(path, EditSettings(), preview_size).image
+                self.preview_queue.put((generation, path, edited, original, None))
+            except Exception as exc:  # noqa: BLE001 - surface preview errors in the UI.
+                self.preview_queue.put((generation, path, Image.new("RGB", (1, 1)), None, str(exc)))
+
+        Thread(target=worker, daemon=True).start()
+
+    def _process_queues(self) -> None:
+        try:
+            while True:
+                generation, path, edited, original, error = self.preview_queue.get_nowait()
+                if generation == self.preview_generation and path == self.active_file:
+                    if error:
+                        self._show_preview_message(f"Preview failed: {error}")
+                    elif self.compare_enabled and original is not None:
+                        self._show_compare(original, edited)
+                    else:
+                        self._show_single_preview(edited)
+        except Empty:
+            pass
+
+        try:
+            while True:
+                item = self.export_queue.get_nowait()
+                if isinstance(item, tuple) and item[0] == "complete":
+                    assert isinstance(item[1], BatchResult)
+                    self._finish_export(item[1])
+                else:
+                    assert isinstance(item, ConversionResult)
+                    self._record_export_result(item)
+        except Empty:
+            pass
+
+        self.after(100, self._process_queues)
+
+    def _clear_preview_area(self) -> None:
+        for child in self.preview_area.winfo_children():
+            child.destroy()
+
+    def _show_preview_message(self, message: str) -> None:
+        self._clear_preview_area()
+        self.preview_area.grid_columnconfigure(0, weight=1, uniform="")
+        self.preview_area.grid_columnconfigure(1, weight=0, uniform="")
+        ctk.CTkLabel(self.preview_area, text=message, font=font(15), text_color=COLORS["muted"]).grid(
+            row=0, column=0, padx=18, pady=18
+        )
+
+    def _show_single_preview(self, image: Image.Image) -> None:
+        self._clear_preview_area()
+        self.preview_area.grid_columnconfigure(0, weight=1, uniform="")
+        self.preview_area.grid_columnconfigure(1, weight=0, uniform="")
+        self.preview_photo = ImageTk.PhotoImage(image)
+        ctk.CTkLabel(self.preview_area, text="", image=self.preview_photo).grid(row=0, column=0, sticky="nsew")
+
+    def _show_compare(self, original: Image.Image, edited: Image.Image) -> None:
+        self._clear_preview_area()
+        self.preview_area.grid_columnconfigure(0, weight=1, uniform="compare")
+        self.preview_area.grid_columnconfigure(1, weight=1, uniform="compare")
+        self.compare_left_photo = ImageTk.PhotoImage(original)
+        self.compare_right_photo = ImageTk.PhotoImage(edited)
+        left = ctk.CTkFrame(self.preview_area, fg_color="transparent")
+        right = ctk.CTkFrame(self.preview_area, fg_color="transparent")
+        left.grid(row=0, column=0, padx=(14, 7), pady=14, sticky="nsew")
+        right.grid(row=0, column=1, padx=(7, 14), pady=14, sticky="nsew")
+        ctk.CTkLabel(left, text="Original", font=font(13, "bold"), text_color=COLORS["muted"]).pack(anchor="w")
+        ctk.CTkLabel(left, text="", image=self.compare_left_photo).pack(expand=True)
+        ctk.CTkLabel(right, text="Edited", font=font(13, "bold"), text_color=COLORS["muted"]).pack(anchor="w")
+        ctk.CTkLabel(right, text="", image=self.compare_right_photo).pack(expand=True)
+
+    def _set_empty_state(self) -> None:
+        self._show_preview_message("Choose ARW files to begin.")
+        self._sync_controls_from_settings()
+        self._refresh_actions()
+
+    def _export_selected(self) -> None:
+        files = self._get_checked_files()
+        if not files:
+            return
+        self._start_export(files)
+
+    def _export_all(self) -> None:
+        self._start_export(list(self.selected_files))
+
+    def _start_export(self, files: list[Path]) -> None:
+        if not files:
+            messagebox.showwarning("No files selected", "Choose ARW files before exporting.")
+            return
+        if self.export_dir is None:
+            messagebox.showwarning("No export folder", "Choose an export folder before exporting.")
+            return
+        missing = [path for path in files if not path.is_file()]
+        if missing:
+            messagebox.showerror("ARW source unavailable", f"File is unavailable:\n{missing[0]}")
+            return
+
+        self._commit_pending_history()
+        self.cancel_event.clear()
+        self.export_total = len(files)
+        self.export_done = 0
+        self._set_exporting(True)
+        self.progress_bar.set(0)
+        self._write_status(f"Exporting {len(files)} file{'s' if len(files) != 1 else ''}...")
+        settings_by_path = {path: self.histories.get(path, EditHistory()).current for path in files}
+
+        def worker() -> None:
+            assert self.export_dir is not None
+            result = convert_batch(
+                files,
+                self.export_dir,
+                progress_callback=lambda item: self.export_queue.put(item),
+                cancel_event=self.cancel_event,
+                settings_by_path=settings_by_path,
+            )
+            self.export_queue.put(("complete", result))
+
+        Thread(target=worker, daemon=True).start()
+
+    def _record_export_result(self, result: ConversionResult) -> None:
+        self.export_done += 1
+        progress = self.export_done / self.export_total if self.export_total else 0
+        self.progress_bar.set(progress)
+        if result.status == "converted":
+            message = f"Exported {result.output_path.name if result.output_path else result.input_path.name}"
+        elif result.status == "skipped":
+            message = f"Skipped {result.input_path.name}: JPG already exists"
+        elif result.status == "cancelled":
+            message = f"Cancelled {result.input_path.name}"
+        else:
+            message = f"Failed {result.input_path.name}: {result.error}"
+        self._write_status(message)
+
+    def _finish_export(self, result: BatchResult) -> None:
+        self._set_exporting(False)
+        self.progress_bar.set(1 if result.total else 0)
+        self._write_status(
+            f"Done: {result.succeeded} exported, {result.skipped} skipped, "
+            f"{result.failed} failed, {result.cancelled} cancelled."
+        )
+
+    def _request_stop(self) -> None:
+        self.cancel_event.set()
+        self._write_status("Stop requested. Active exports will finish cleanly.")
+
+    def _set_exporting(self, exporting: bool) -> None:
+        self.controls_enabled = not exporting
+        state = "disabled" if exporting else "normal"
+        for button in (
+            self.source_button,
+            self.export_folder_button,
+            self.export_selected_button,
+            self.export_all_button,
+            self.reset_button,
+            self.reset_all_button,
+            self.copy_button,
+            self.paste_button,
+        ):
+            button.configure(state=state)
+        self.wb_menu.configure(state=state)
+        self.nr_menu.configure(state=state)
+        for slider in self.slider_widgets.values():
+            slider.configure(state=state)
+        for entry in self.entry_widgets.values():
+            entry.configure(state=state)
+        self.stop_button.configure(state="normal" if exporting else "disabled")
+        self._refresh_actions()
+
+    def _refresh_actions(self) -> None:
+        history = self._get_history()
+        has_file = self.active_file is not None
+        has_export = self.export_dir is not None
+        has_checked_files = bool(self._get_checked_files())
+        self.undo_button.configure(state="normal" if history and history.can_undo and self.controls_enabled else "disabled")
+        self.redo_button.configure(state="normal" if history and history.can_redo and self.controls_enabled else "disabled")
+        self.compare_button.configure(state="normal" if has_file and self.controls_enabled else "disabled")
+        self.export_selected_button.configure(
+            state="normal" if has_checked_files and has_export and self.controls_enabled else "disabled"
+        )
+        self.export_all_button.configure(
+            state="normal" if self.selected_files and has_export and self.controls_enabled else "disabled"
+        )
+        self.stop_button.configure(state="disabled" if self.controls_enabled else "normal")
+        self.paste_button.configure(
+            state="normal" if self.clipboard_settings is not None and has_file and self.controls_enabled else "disabled"
+        )
+
+    def _write_status(self, message: str) -> None:
+        self.status_label.configure(text=message)
+
+    def _get_checked_files(self) -> list[Path]:
+        return [path for path in self.selected_files if self.file_export_vars.get(path) and self.file_export_vars[path].get()]
+
+
+def main() -> None:
+    app = RawEditorApp()
+    app.mainloop()

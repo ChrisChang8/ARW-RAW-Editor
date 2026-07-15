@@ -1,0 +1,75 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageEnhance
+
+from raw_editor.domain.models import EditSettings, PreviewResult
+
+
+def build_rawpy_postprocess_params(settings: EditSettings, preview: bool = False) -> dict[str, Any]:
+    import rawpy
+
+    params: dict[str, Any] = {
+        "use_camera_wb": settings.white_balance == "camera",
+        "use_auto_wb": settings.white_balance == "auto",
+        "half_size": preview,
+        "no_auto_bright": False,
+        "output_color": rawpy.ColorSpace.sRGB,  # pyright: ignore[reportPrivateImportUsage]
+        "output_bps": 8,
+        "exp_shift": 2 ** settings.exposure,
+        "exp_preserve_highlights": settings.highlight_recovery,
+        "bright": settings.brightness,
+        "gamma": (settings.gamma, 4.5),
+        "chromatic_aberration": (
+            settings.chromatic_aberration_red,
+            settings.chromatic_aberration_blue,
+        ),
+    }
+
+    if settings.white_balance == "custom":
+        params["user_wb"] = (
+            settings.temperature,
+            1.0,
+            settings.tint,
+            1.0,
+        )
+
+    if settings.noise_reduction == "light":
+        params["fbdd_noise_reduction"] = rawpy.FBDDNoiseReductionMode.Light
+    elif settings.noise_reduction == "medium":
+        params["fbdd_noise_reduction"] = rawpy.FBDDNoiseReductionMode.Full
+
+    return params
+
+
+def render_preview(input_path: Path, settings: EditSettings, max_size: tuple[int, int]) -> PreviewResult:
+    image = render_raw_image(input_path, settings, preview=True)
+    image.thumbnail(max_size, Image.Resampling.LANCZOS)
+    return PreviewResult(input_path=Path(input_path), image=image, settings=settings)
+
+
+def render_full_image(input_path: Path, settings: EditSettings) -> Image.Image:
+    return render_raw_image(input_path, settings, preview=False)
+
+
+def render_raw_image(input_path: Path, settings: EditSettings, preview: bool = False) -> Image.Image:
+    import rawpy
+
+    with rawpy.imread(str(input_path)) as raw:
+        rgb = raw.postprocess(**build_rawpy_postprocess_params(settings, preview=preview))
+
+    image = Image.fromarray(rgb)
+    return apply_postprocess_edits(image, settings)
+
+
+def apply_postprocess_edits(image: Image.Image, settings: EditSettings) -> Image.Image:
+    edited = image.convert("RGB")
+    if settings.contrast != 1.0:
+        edited = ImageEnhance.Contrast(edited).enhance(settings.contrast)
+    if settings.saturation != 1.0:
+        edited = ImageEnhance.Color(edited).enhance(settings.saturation)
+    if settings.sharpness != 1.0:
+        edited = ImageEnhance.Sharpness(edited).enhance(settings.sharpness)
+    return edited

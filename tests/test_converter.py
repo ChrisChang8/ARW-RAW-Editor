@@ -2,12 +2,12 @@ from pathlib import Path
 from threading import Event
 import os
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-import converter
-from converter import (
+from raw_editor.domain import EditSettings
+from raw_editor.export import converter
+from raw_editor.export.converter import (
     _save_jpeg_with_fallback,
     convert_arw_to_jpg,
     convert_batch,
@@ -158,41 +158,40 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(result.cancelled, 0)
         self.assertIn("Expected an ARW file", result.results[0].error or "")
 
-    def test_convert_arw_to_jpg_imports_image_runtime(self) -> None:
-        class FakeRaw:
-            def __enter__(self) -> "FakeRaw":
-                return self
-
-            def __exit__(self, *_args: object) -> None:
-                return None
-
-            def postprocess(self, **_options: object) -> object:
-                return object()
-
-        class FakeImageModule:
-            @staticmethod
-            def fromarray(_rgb: object) -> object:
-                return object()
-
+    def test_convert_arw_to_jpg_applies_editor_settings(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "photo.ARW"
             output = Path(tmp) / "photo.jpg"
             source.write_bytes(b"raw")
+            settings = EditSettings(exposure=0.5)
 
-            with mock.patch.dict(
-                "sys.modules",
-                {
-                    "rawpy": SimpleNamespace(
-                        imread=lambda _path: FakeRaw(),
-                        ColorSpace=SimpleNamespace(sRGB="sRGB"),
-                    ),
-                    "PIL": SimpleNamespace(Image=FakeImageModule),
-                },
-            ), mock.patch.object(converter, "_save_jpeg_with_fallback") as save_mock:
-                created_path = convert_arw_to_jpg(source, output)
+            with mock.patch.object(converter, "render_full_image") as render_mock, mock.patch.object(
+                converter,
+                "_save_jpeg_with_fallback",
+            ) as save_mock:
+                created_path = convert_arw_to_jpg(source, output, settings=settings)
 
         self.assertEqual(created_path, output)
+        render_mock.assert_called_once_with(source, settings)
         save_mock.assert_called_once()
+
+    def test_convert_batch_passes_per_file_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "photo.ARW"
+            source.write_bytes(b"raw")
+            settings = EditSettings(exposure=1.0)
+
+            with mock.patch.object(converter, "convert_arw_to_jpg", return_value=root / "photo.jpg") as convert_mock:
+                result = convert_batch(
+                    [source],
+                    root,
+                    max_workers=1,
+                    settings_by_path={source: settings},
+                )
+
+        self.assertEqual(result.succeeded, 1)
+        convert_mock.assert_called_once_with(source, root / "photo.jpg", quality=100, settings=settings)
 
     def test_jpeg_save_falls_back_when_optimized_progressive_save_fails(self) -> None:
         class FakeImage:
