@@ -7,12 +7,19 @@ The application converts Sony `.ARW` RAW files into high-quality JPG files throu
 ## User Flow
 
 1. The user opens the desktop app.
-2. The user selects individual `.ARW` files or selects a folder.
-3. Folder selection scans only the selected folder and ignores subfolders.
-4. Non-ARW files, including existing JPGs, are ignored.
-5. The user selects an export folder.
-6. The user starts conversion.
-7. The app shows progress, success count, failure count, current file, and a per-file log.
+2. The user chooses an ARW source from the first step card.
+3. The source modal lets the user select individual `.ARW` files or select a folder.
+4. Folder selection scans only the selected folder and ignores subfolders.
+5. Non-ARW files, including existing JPGs, are ignored.
+6. The user chooses an export folder from the second step card.
+7. The user starts conversion from the third step card.
+8. The app shows progress, compact stats, current state, and a per-file log.
+
+## Interface Direction
+
+The desktop UI uses a minimal black-and-white glassmorphism direction: dark shell, soft bordered panels, large title, compact rounded bubble-style workflow cards, compact progress-header stats, log panel, and a small local-processing footer. Step cards should stay short, rounded, and easy to scan; numbered step badges are true circles. The next required step receives the white highlight, completed steps become subdued, and selected source/export details appear inside their step cards.
+
+Design tokens, sizing, radii, fonts, and step visual states live in `ui_design.py`. `app.py` should own layout, interaction flow, and event handling while importing shared presentation constants from that design module.
 
 ## Conversion Pipeline
 

@@ -5,10 +5,12 @@ from queue import Empty, Queue
 from threading import Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox
+from typing import Callable
 
 import customtkinter as ctk
 
 from converter import ConversionResult, convert_batch, discover_arw_files
+from ui_design import COLORS, LAYOUT, RADIUS, STEP_VISUALS, WINDOW_ALPHA, WINDOW_GEOMETRY, WINDOW_MIN_SIZE, font
 
 
 class RawConverterApp(ctk.CTk):
@@ -16,10 +18,9 @@ class RawConverterApp(ctk.CTk):
         super().__init__()
 
         self.title("ARW to JPG Converter")
-        self.geometry("980x680")
-        self.minsize(860, 600)
-        self.configure(fg_color="#10131a")
-        self.attributes("-alpha", 0.97)
+        self.geometry(WINDOW_GEOMETRY)
+        self.minsize(*WINDOW_MIN_SIZE)
+        self.attributes("-alpha", WINDOW_ALPHA)
 
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
@@ -31,149 +32,369 @@ class RawConverterApp(ctk.CTk):
         self.completed_count = 0
         self.success_count = 0
         self.failure_count = 0
+        self.controls_enabled = True
+        self.source_modal: ctk.CTkToplevel | None = None
+
+        self.step_cards: dict[str, ctk.CTkFrame] = {}
+        self.step_badges: dict[str, tk.Canvas] = {}
+        self.step_badge_ovals: dict[str, int] = {}
+        self.step_badge_texts: dict[str, int] = {}
+        self.step_titles: dict[str, ctk.CTkLabel] = {}
+        self.step_statuses: dict[str, ctk.CTkLabel] = {}
 
         self._build_ui()
+        self._refresh_step_states()
         self.after(100, self._process_result_queue)
 
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self.configure(fg_color=COLORS["bg"])
 
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, padx=28, pady=(24, 12), sticky="ew")
+        shell = ctk.CTkFrame(
+            self,
+            corner_radius=RADIUS["shell"],
+            fg_color=COLORS["panel"],
+            border_width=1,
+            border_color=COLORS["border"],
+        )
+        shell.grid(row=0, column=0, padx=LAYOUT["shell_pad"], pady=LAYOUT["shell_pad"], sticky="nsew")
+        shell.grid_columnconfigure(0, weight=1)
+        shell.grid_rowconfigure(2, weight=1)
+
+        self._build_header(shell)
+        self._build_steps(shell)
+        self._build_progress_panel(shell)
+        self._build_footer(shell)
+
+    def _build_header(self, parent: ctk.CTkFrame) -> None:
+        header = ctk.CTkFrame(parent, fg_color="transparent")
+        header.grid(row=0, column=0, padx=LAYOUT["section_pad_x"], pady=LAYOUT["header_pad_y"], sticky="ew")
         header.grid_columnconfigure(0, weight=1)
 
         title = ctk.CTkLabel(
             header,
             text="ARW to JPG Converter",
-            font=ctk.CTkFont(size=30, weight="bold"),
-            text_color="#f7fbff",
+            font=font(34, "bold"),
+            text_color=COLORS["text"],
         )
         title.grid(row=0, column=0, sticky="w")
 
         subtitle = ctk.CTkLabel(
             header,
-            text="Select Sony RAW files, choose an export folder, and convert to maximum-quality JPG.",
-            font=ctk.CTkFont(size=14),
-            text_color="#aeb8c8",
+            text="Choose a source, choose where JPGs go, then convert.",
+            font=font(15),
+            text_color=COLORS["muted"],
         )
         subtitle.grid(row=1, column=0, pady=(6, 0), sticky="w")
 
-        shell = ctk.CTkFrame(self, corner_radius=22, fg_color="#1a2030", border_width=1, border_color="#334056")
-        shell.grid(row=1, column=0, padx=28, pady=(0, 28), sticky="nsew")
-        shell.grid_columnconfigure(0, weight=1)
-        shell.grid_columnconfigure(1, weight=1)
-        shell.grid_rowconfigure(2, weight=1)
+        settings_button = ctk.CTkButton(
+            header,
+            text="Settings",
+            command=self._show_settings,
+            width=116,
+            height=38,
+            corner_radius=RADIUS["button"],
+            fg_color=COLORS["panel_soft"],
+            hover_color=COLORS["panel_hover"],
+            border_width=1,
+            border_color=COLORS["border_done"],
+            text_color=COLORS["text"],
+            font=font(13),
+        )
+        settings_button.grid(row=0, column=1, rowspan=2, sticky="e")
 
-        controls = ctk.CTkFrame(shell, corner_radius=18, fg_color="#242b3a", border_width=1, border_color="#3d4960")
-        controls.grid(row=0, column=0, columnspan=2, padx=18, pady=18, sticky="ew")
-        controls.grid_columnconfigure((0, 1, 2, 3), weight=1)
+    def _build_steps(self, parent: ctk.CTkFrame) -> None:
+        steps = ctk.CTkFrame(
+            parent,
+            corner_radius=RADIUS["bubble_section"],
+            fg_color=COLORS["step_section"],
+            border_width=1,
+            border_color=COLORS["border"],
+        )
+        steps.grid(row=1, column=0, padx=LAYOUT["section_pad_x"], pady=LAYOUT["steps_pad_y"], sticky="ew")
+        for column in range(3):
+            steps.grid_columnconfigure(column, weight=1, uniform="steps")
 
-        self.files_button = ctk.CTkButton(controls, text="Select ARW Files", command=self._select_files, height=44)
-        self.files_button.grid(row=0, column=0, padx=10, pady=12, sticky="ew")
-
-        self.folder_button = ctk.CTkButton(controls, text="Select Folder", command=self._select_folder, height=44)
-        self.folder_button.grid(row=0, column=1, padx=10, pady=12, sticky="ew")
-
-        self.export_button = ctk.CTkButton(controls, text="Export Folder", command=self._select_export_folder, height=44)
-        self.export_button.grid(row=0, column=2, padx=10, pady=12, sticky="ew")
-
-        self.convert_button = ctk.CTkButton(
-            controls,
-            text="Convert",
+        self._create_step_card(
+            steps,
+            key="source",
+            column=0,
+            number="1",
+            title="Choose ARW Source",
+            status="Select files or a folder",
+            command=self._open_source_modal,
+        )
+        self._create_step_card(
+            steps,
+            key="export",
+            column=1,
+            number="2",
+            title="Choose Export Folder",
+            status="Select destination",
+            command=self._select_export_folder,
+        )
+        self._create_step_card(
+            steps,
+            key="convert",
+            column=2,
+            number="3",
+            title="Convert",
+            status="Ready after source and export",
             command=self._start_conversion,
-            fg_color="#70d6ff",
-            hover_color="#93e1ff",
-            text_color="#071018",
-            height=44,
         )
-        self.convert_button.grid(row=0, column=3, padx=10, pady=12, sticky="ew")
 
-        summary_panel = ctk.CTkFrame(shell, corner_radius=18, fg_color="#202738", border_width=1, border_color="#3a455d")
-        summary_panel.grid(row=1, column=0, padx=(18, 9), pady=(0, 18), sticky="nsew")
-        summary_panel.grid_columnconfigure(0, weight=1)
+    def _create_step_card(
+        self,
+        parent: ctk.CTkFrame,
+        key: str,
+        column: int,
+        number: str,
+        title: str,
+        status: str,
+        command: Callable[[], None],
+    ) -> None:
+        card = ctk.CTkFrame(
+            parent,
+            corner_radius=RADIUS["step_card"],
+            fg_color=COLORS["card"],
+            border_width=1,
+            border_color=COLORS["border"],
+        )
+        card.grid(
+            row=0,
+            column=column,
+            padx=LAYOUT["step_card_pad"],
+            pady=LAYOUT["step_card_pad"],
+            sticky="nsew",
+        )
+        card.grid_columnconfigure(1, weight=1)
 
-        self.selection_label = ctk.CTkLabel(
-            summary_panel,
-            text="No ARW files selected",
+        badge_size = LAYOUT["step_badge_size"]
+        badge = tk.Canvas(
+            card,
+            width=badge_size,
+            height=badge_size,
+            bg=COLORS["card"],
+            highlightthickness=0,
+            bd=0,
+        )
+        badge.grid(row=0, column=0, rowspan=2, padx=(16, 12), pady=LAYOUT["step_card_inner_y"])
+        oval_id = badge.create_oval(
+            1,
+            1,
+            badge_size - 1,
+            badge_size - 1,
+            fill=COLORS["badge_idle"],
+            outline=COLORS["badge_idle_border"],
+            width=1,
+        )
+        text_id = badge.create_text(
+            badge_size / 2,
+            badge_size / 2,
+            text=number,
+            fill=COLORS["text"],
+            font=("Segoe UI", 9, "bold"),
+        )
+
+        title_label = ctk.CTkLabel(
+            card,
+            text=title,
             anchor="w",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color="#f5f8ff",
+            height=20,
+            text_color=COLORS["text"],
+            font=font(15, "bold"),
         )
-        self.selection_label.grid(row=0, column=0, padx=18, pady=(18, 8), sticky="ew")
+        title_label.grid(
+            row=0,
+            column=1,
+            padx=(0, 18),
+            pady=(LAYOUT["step_card_inner_y"], LAYOUT["step_title_gap"]),
+            sticky="ew",
+        )
 
-        self.export_label = ctk.CTkLabel(
-            summary_panel,
-            text="Export folder: not selected",
+        status_label = ctk.CTkLabel(
+            card,
+            text=status,
             anchor="w",
-            wraplength=420,
-            text_color="#b9c4d6",
+            height=18,
+            text_color=COLORS["muted"],
+            font=font(12),
         )
-        self.export_label.grid(row=1, column=0, padx=18, pady=(0, 18), sticky="ew")
+        status_label.grid(row=1, column=1, padx=(0, 18), pady=(0, LAYOUT["step_card_inner_y"]), sticky="ew")
 
-        stats_panel = ctk.CTkFrame(shell, corner_radius=18, fg_color="#202738", border_width=1, border_color="#3a455d")
-        stats_panel.grid(row=1, column=1, padx=(9, 18), pady=(0, 18), sticky="nsew")
-        stats_panel.grid_columnconfigure((0, 1, 2), weight=1)
+        def on_click(_event: tk.Event[tk.Misc] | None = None) -> None:
+            if self.controls_enabled:
+                command()
 
-        self.total_value = self._stat(stats_panel, "Total", "0", 0)
-        self.success_value = self._stat(stats_panel, "Done", "0", 1)
-        self.failure_value = self._stat(stats_panel, "Failed", "0", 2)
+        for widget in (card, badge, title_label, status_label):
+            widget.bind("<Button-1>", on_click)
+            widget.configure(cursor="hand2")
 
-        progress_panel = ctk.CTkFrame(shell, corner_radius=18, fg_color="#202738", border_width=1, border_color="#3a455d")
-        progress_panel.grid(row=2, column=0, columnspan=2, padx=18, pady=(0, 18), sticky="nsew")
+        self.step_cards[key] = card
+        self.step_badges[key] = badge
+        self.step_badge_ovals[key] = oval_id
+        self.step_badge_texts[key] = text_id
+        self.step_titles[key] = title_label
+        self.step_statuses[key] = status_label
+
+    def _build_progress_panel(self, parent: ctk.CTkFrame) -> None:
+        progress_panel = ctk.CTkFrame(
+            parent,
+            corner_radius=RADIUS["section"],
+            fg_color=COLORS["panel_soft"],
+            border_width=1,
+            border_color=COLORS["border"],
+        )
+        progress_panel.grid(row=2, column=0, padx=LAYOUT["section_pad_x"], pady=LAYOUT["progress_pad_y"], sticky="nsew")
         progress_panel.grid_columnconfigure(0, weight=1)
         progress_panel.grid_rowconfigure(2, weight=1)
 
+        progress_header = ctk.CTkFrame(progress_panel, fg_color="transparent")
+        progress_header.grid(row=0, column=0, padx=24, pady=(22, 10), sticky="ew")
+        progress_header.grid_columnconfigure(0, weight=1)
+
         self.current_label = ctk.CTkLabel(
-            progress_panel,
+            progress_header,
             text="Ready",
             anchor="w",
-            text_color="#dce6f5",
-            font=ctk.CTkFont(size=14),
+            text_color=COLORS["text"],
+            font=font(17, "bold"),
         )
-        self.current_label.grid(row=0, column=0, padx=18, pady=(18, 8), sticky="ew")
+        self.current_label.grid(row=0, column=0, sticky="ew")
 
-        self.progress_bar = ctk.CTkProgressBar(progress_panel)
-        self.progress_bar.grid(row=1, column=0, padx=18, pady=(0, 14), sticky="ew")
+        self.stats_label = ctk.CTkLabel(
+            progress_header,
+            text="0 total   0 done   0 failed   0%",
+            text_color=COLORS["muted"],
+            font=font(13),
+        )
+        self.stats_label.grid(row=0, column=1, sticky="e")
+
+        self.progress_bar = ctk.CTkProgressBar(
+            progress_panel,
+            height=8,
+            progress_color=COLORS["progress_fill"],
+            fg_color=COLORS["progress_track"],
+            corner_radius=999,
+        )
+        self.progress_bar.grid(row=1, column=0, padx=24, pady=(0, 18), sticky="ew")
         self.progress_bar.set(0)
 
         self.log_box = ctk.CTkTextbox(
             progress_panel,
-            corner_radius=14,
-            fg_color="#111722",
+            corner_radius=RADIUS["log"],
+            fg_color=COLORS["log_bg"],
             border_width=1,
-            border_color="#2e384c",
-            text_color="#d8e2f0",
+            border_color=COLORS["border"],
+            text_color=COLORS["log_text"],
+            font=font(13),
         )
-        self.log_box.grid(row=2, column=0, padx=18, pady=(0, 18), sticky="nsew")
-        self.log_box.insert("end", "Conversion log will appear here.\n")
+        self.log_box.grid(row=2, column=0, padx=24, pady=(0, 24), sticky="nsew")
+        self.log_box.insert("end", "Choose an ARW source to begin.\n")
         self.log_box.configure(state="disabled")
 
-    def _stat(self, parent: ctk.CTkFrame, label: str, value: str, column: int) -> ctk.CTkLabel:
-        frame = ctk.CTkFrame(parent, fg_color="transparent")
-        frame.grid(row=0, column=column, padx=12, pady=18, sticky="nsew")
-
-        value_label = ctk.CTkLabel(
-            frame,
-            text=value,
-            font=ctk.CTkFont(size=28, weight="bold"),
-            text_color="#f7fbff",
+    def _build_footer(self, parent: ctk.CTkFrame) -> None:
+        footer = ctk.CTkFrame(
+            parent,
+            corner_radius=RADIUS["log"],
+            fg_color=COLORS["log_bg"],
+            border_width=1,
+            border_color=COLORS["footer_border"],
         )
-        value_label.pack()
+        footer.grid(row=3, column=0, padx=0, pady=0, sticky="ew")
+        footer.grid_columnconfigure(0, weight=1)
 
-        text_label = ctk.CTkLabel(frame, text=label, text_color="#9eacc0")
-        text_label.pack(pady=(2, 0))
-        return value_label
+        left_footer = ctk.CTkLabel(
+            footer,
+            text="Secure processing   -    localized convertor ensures all ARW files are processed on your device",
+            text_color=COLORS["muted"],
+            font=font(13),
+        )
+        left_footer.grid(row=0, column=0, padx=24, pady=LAYOUT["footer_pad_y"], sticky="w")
 
-    def _select_files(self) -> None:
+        right_footer = ctk.CTkLabel(
+            footer,
+            text="Dark mode        v1.0.0",
+            text_color=COLORS["muted"],
+            font=font(13),
+        )
+        right_footer.grid(row=0, column=1, padx=24, pady=LAYOUT["footer_pad_y"], sticky="e")
+
+    def _open_source_modal(self) -> None:
+        if not self.controls_enabled:
+            return
+
+        if self.source_modal is not None and self.source_modal.winfo_exists():
+            self.source_modal.focus()
+            return
+
+        modal = ctk.CTkToplevel(self)
+        modal.title("Choose ARW Source")
+        modal.geometry("420x220")
+        modal.resizable(False, False)
+        modal.configure(fg_color=COLORS["bg"])
+        modal.transient(self)
+        modal.grab_set()
+        for column in range(2):
+            modal.grid_columnconfigure(column, weight=1, uniform="source")
+        self.source_modal = modal
+
+        title = ctk.CTkLabel(
+            modal,
+            text="Choose ARW Source",
+            text_color=COLORS["text"],
+            font=font(22, "bold"),
+        )
+        title.grid(row=0, column=0, columnspan=2, padx=24, pady=(24, 6), sticky="w")
+
+        subtitle = ctk.CTkLabel(
+            modal,
+            text="Select individual ARW files or scan one folder.",
+            text_color=COLORS["muted"],
+            font=font(13),
+        )
+        subtitle.grid(row=1, column=0, columnspan=2, padx=24, pady=(0, 22), sticky="w")
+
+        files_button = self._modal_button(modal, "Select Files", self._select_files_from_modal)
+        files_button.grid(row=2, column=0, padx=(24, 8), pady=(0, 24), sticky="ew")
+
+        folder_button = self._modal_button(modal, "Select Folder", self._select_folder_from_modal)
+        folder_button.grid(row=2, column=1, padx=(8, 24), pady=(0, 24), sticky="ew")
+
+    def _modal_button(self, parent: ctk.CTkToplevel, text: str, command: Callable[[], None]) -> ctk.CTkButton:
+        return ctk.CTkButton(
+            parent,
+            text=text,
+            command=command,
+            height=54,
+            corner_radius=RADIUS["log"],
+            fg_color=COLORS["card"],
+            hover_color=COLORS["modal_button_hover"],
+            border_width=1,
+            border_color=COLORS["border_done"],
+            text_color=COLORS["text"],
+            font=font(15, "bold"),
+        )
+
+    def _close_source_modal(self) -> None:
+        if self.source_modal is not None and self.source_modal.winfo_exists():
+            self.source_modal.grab_release()
+            self.source_modal.destroy()
+        self.source_modal = None
+
+    def _select_files_from_modal(self) -> None:
+        self._close_source_modal()
         filenames = filedialog.askopenfilenames(
             title="Select ARW files",
             filetypes=[("Sony RAW files", "*.arw *.ARW"), ("All files", "*.*")],
         )
         files = [Path(filename) for filename in filenames if Path(filename).suffix.lower() == ".arw"]
-        self._set_selected_files(files)
+        if files:
+            self._set_selected_files(files)
 
-    def _select_folder(self) -> None:
+    def _select_folder_from_modal(self) -> None:
+        self._close_source_modal()
         folder = filedialog.askdirectory(title="Select folder containing ARW files")
         if not folder:
             return
@@ -186,30 +407,34 @@ class RawConverterApp(ctk.CTk):
 
         if not files:
             messagebox.showinfo("No ARW files found", "The selected folder does not contain ARW files.")
+            return
+
         self._set_selected_files(files)
 
     def _select_export_folder(self) -> None:
+        if not self.controls_enabled:
+            return
+
         folder = filedialog.askdirectory(title="Select export folder")
         if not folder:
             return
 
         self.export_dir = Path(folder)
-        self.export_label.configure(text=f"Export folder: {self.export_dir}")
+        self._refresh_step_states()
+        self._write_log(f"Export folder: {self.export_dir}", replace=not self.selected_files)
 
     def _set_selected_files(self, files: list[Path]) -> None:
         self.selected_files = files
-        count = len(files)
-        self.total_value.configure(text=str(count))
-        self.selection_label.configure(text=f"{count} ARW file{'s' if count != 1 else ''} selected")
         self._reset_progress()
-        self._write_log(f"Selected {count} ARW file{'s' if count != 1 else ''}.", replace=True)
+        self._refresh_step_states()
+        self._write_log(f"Source ready: {len(files)} ARW file{'s' if len(files) != 1 else ''}.", replace=True)
 
     def _start_conversion(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
             return
 
         if not self.selected_files:
-            messagebox.showwarning("No files selected", "Select ARW files or a folder before converting.")
+            messagebox.showwarning("No files selected", "Choose ARW files or a source folder before converting.")
             return
 
         if self.export_dir is None:
@@ -218,6 +443,7 @@ class RawConverterApp(ctk.CTk):
 
         self._reset_progress()
         self._set_controls_enabled(False)
+        self._refresh_step_states(converting=True)
         self.current_label.configure(text="Starting conversion...")
         self._write_log("Starting conversion...\n", replace=True)
 
@@ -258,32 +484,90 @@ class RawConverterApp(ctk.CTk):
             self.failure_count += 1
             message = f"Failed {result.input_path.name}: {result.error}"
 
-        total = max(1, len(self.selected_files))
-        self.progress_bar.set(self.completed_count / total)
-        self.success_value.configure(text=str(self.success_count))
-        self.failure_value.configure(text=str(self.failure_count))
-        self.current_label.configure(text=f"{self.completed_count}/{len(self.selected_files)}: {result.input_path.name}")
+        self.current_label.configure(text=f"Converting {self.completed_count} of {len(self.selected_files)}")
+        self._update_progress()
         self._write_log(message)
 
     def _finish_conversion(self) -> None:
         self._set_controls_enabled(True)
-        self.current_label.configure(
-            text=f"Finished: {self.success_count} converted, {self.failure_count} failed."
-        )
+        self.current_label.configure(text=f"Finished: {self.success_count} converted, {self.failure_count} failed.")
+        self._refresh_step_states()
+        self._update_progress()
 
     def _reset_progress(self) -> None:
         self.completed_count = 0
         self.success_count = 0
         self.failure_count = 0
         self.progress_bar.set(0)
-        self.success_value.configure(text="0")
-        self.failure_value.configure(text="0")
         self.current_label.configure(text="Ready")
+        self._update_progress()
+
+    def _update_progress(self) -> None:
+        total = len(self.selected_files)
+        progress = self.completed_count / total if total else 0
+        self.progress_bar.set(progress)
+        self.stats_label.configure(
+            text=(
+                f"{total} total   "
+                f"{self.success_count} done   "
+                f"{self.failure_count} failed   "
+                f"{round(progress * 100)}%"
+            )
+        )
+
+    def _refresh_step_states(self, converting: bool = False) -> None:
+        source_done = bool(self.selected_files)
+        export_done = self.export_dir is not None
+
+        source_status = (
+            f"{len(self.selected_files)} ARW file{'s' if len(self.selected_files) != 1 else ''} ready"
+            if source_done
+            else "Select files or a folder"
+        )
+        export_status = f"Exports to: {self.export_dir.name}" if export_done and self.export_dir else "Select destination"
+
+        if converting:
+            active_key = "convert"
+            convert_status = "Converting..."
+        elif not source_done:
+            active_key = "source"
+            convert_status = "Ready after source and export"
+        elif not export_done:
+            active_key = "export"
+            convert_status = "Ready after export folder"
+        else:
+            active_key = "convert"
+            convert_status = "Ready to start"
+
+        self.step_statuses["source"].configure(text=source_status)
+        self.step_statuses["export"].configure(text=export_status)
+        self.step_statuses["convert"].configure(text=convert_status)
+
+        for key, card in self.step_cards.items():
+            badge = self.step_badges[key]
+            is_active = key == active_key
+            is_done = (key == "source" and source_done) or (key == "export" and export_done)
+            visual = STEP_VISUALS["active"] if is_active else STEP_VISUALS["done"] if is_done else STEP_VISUALS["idle"]
+            card.configure(border_color=visual["border"], fg_color=visual["card_fg"])
+            badge.configure(bg=visual["card_fg"])
+            badge.itemconfigure(self.step_badge_ovals[key], fill=visual["badge_fg"], outline=visual["badge_border"])
+            badge.itemconfigure(self.step_badge_texts[key], fill=visual["badge_text"])
+            self.step_titles[key].configure(text_color=visual["title_text"])
+            self.step_statuses[key].configure(text_color=visual["status_text"])
 
     def _set_controls_enabled(self, enabled: bool) -> None:
-        state = "normal" if enabled else "disabled"
-        for button in (self.files_button, self.folder_button, self.export_button, self.convert_button):
-            button.configure(state=state)
+        self.controls_enabled = enabled
+        cursor = "hand2" if enabled else "arrow"
+        for card in self.step_cards.values():
+            card.configure(cursor=cursor)
+            for child in card.winfo_children():
+                child.configure(cursor=cursor)
+
+    def _show_settings(self) -> None:
+        messagebox.showinfo(
+            "Settings",
+            "Quality is fixed at maximum JPG output: quality 100, 4:4:4 chroma, with a baseline fallback when optimized progressive encoding is not supported for a file.",
+        )
 
     def _write_log(self, message: str, replace: bool = False) -> None:
         self.log_box.configure(state="normal")
