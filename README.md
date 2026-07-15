@@ -2,6 +2,12 @@
 
 A small Windows desktop app for converting Sony `.ARW` RAW files to maximum-quality JPG exports.
 
+## Workflow Notes
+
+- If the expected JPG already exists in the export folder, the app treats that ARW as already converted and skips it instead of creating duplicate `-1` or `-2` files.
+- During conversion, use **Stop** to request a clean cancellation. Active conversions finish, queued files are cancelled, and completed/skipped/failed/cancelled counts stay visible in the summary.
+- After a completed or cancelled run, the step highlight resets to a subdued completed/cancelled state until the source or export folder changes.
+
 ## Run Locally
 
 ```powershell

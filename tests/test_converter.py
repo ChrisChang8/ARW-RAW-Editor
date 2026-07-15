@@ -1,8 +1,12 @@
 from pathlib import Path
+from threading import Event
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
-from converter import convert_batch, discover_arw_files, make_output_path, _save_jpeg_with_fallback
+import converter
+from converter import convert_arw_to_jpg, convert_batch, discover_arw_files, make_output_path, _save_jpeg_with_fallback
 
 
 class ConverterTests(unittest.TestCase):
@@ -29,7 +33,7 @@ class ConverterTests(unittest.TestCase):
 
         self.assertEqual(files, [path])
 
-    def test_make_output_path_auto_renames_existing_files(self) -> None:
+    def test_make_output_path_uses_normal_jpg_name(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             export_dir = Path(tmp)
             (export_dir / "photo.jpg").write_bytes(b"jpg")
@@ -37,7 +41,43 @@ class ConverterTests(unittest.TestCase):
 
             output_path = make_output_path(Path("photo.ARW"), export_dir)
 
-        self.assertEqual(output_path.name, "photo-2.jpg")
+        self.assertEqual(output_path.name, "photo.jpg")
+
+    def test_convert_batch_skips_existing_jpg_without_duplicate_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "photo.ARW"
+            source.write_bytes(b"raw")
+            (root / "photo.jpg").write_bytes(b"jpg")
+
+            result = convert_batch([source], root, max_workers=1)
+
+        self.assertEqual(result.total, 1)
+        self.assertEqual(result.succeeded, 0)
+        self.assertEqual(result.skipped, 1)
+        self.assertEqual(result.failed, 0)
+        self.assertEqual(result.cancelled, 0)
+        self.assertEqual(result.results[0].status, "skipped")
+        self.assertEqual(result.results[0].output_path, root / "photo.jpg")
+        self.assertFalse((root / "photo-1.jpg").exists())
+
+    def test_convert_batch_cancels_before_starting_work(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "photo.ARW"
+            source.write_bytes(b"raw")
+            cancel_event = Event()
+            cancel_event.set()
+
+            result = convert_batch([source], root, max_workers=1, cancel_event=cancel_event)
+
+        self.assertEqual(result.total, 1)
+        self.assertEqual(result.succeeded, 0)
+        self.assertEqual(result.skipped, 0)
+        self.assertEqual(result.failed, 0)
+        self.assertEqual(result.cancelled, 1)
+        self.assertEqual(result.results[0].status, "cancelled")
+        self.assertFalse((root / "photo.jpg").exists())
 
     def test_convert_batch_records_non_arw_error_without_stopping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -49,8 +89,46 @@ class ConverterTests(unittest.TestCase):
 
         self.assertEqual(result.total, 1)
         self.assertEqual(result.succeeded, 0)
+        self.assertEqual(result.skipped, 0)
         self.assertEqual(result.failed, 1)
+        self.assertEqual(result.cancelled, 0)
         self.assertIn("Expected an ARW file", result.results[0].error or "")
+
+    def test_convert_arw_to_jpg_imports_image_runtime(self) -> None:
+        class FakeRaw:
+            def __enter__(self) -> "FakeRaw":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def postprocess(self, **_options: object) -> object:
+                return object()
+
+        class FakeImageModule:
+            @staticmethod
+            def fromarray(_rgb: object) -> object:
+                return object()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "photo.ARW"
+            output = Path(tmp) / "photo.jpg"
+            source.write_bytes(b"raw")
+
+            with mock.patch.dict(
+                "sys.modules",
+                {
+                    "rawpy": SimpleNamespace(
+                        imread=lambda _path: FakeRaw(),
+                        ColorSpace=SimpleNamespace(sRGB="sRGB"),
+                    ),
+                    "PIL": SimpleNamespace(Image=FakeImageModule),
+                },
+            ), mock.patch.object(converter, "_save_jpeg_with_fallback") as save_mock:
+                created_path = convert_arw_to_jpg(source, output)
+
+        self.assertEqual(created_path, output)
+        save_mock.assert_called_once()
 
     def test_jpeg_save_falls_back_when_optimized_progressive_save_fails(self) -> None:
         class FakeImage:

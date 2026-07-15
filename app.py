@@ -2,14 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Thread
+from threading import Event, Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox
 from typing import Callable
 
 import customtkinter as ctk
 
-from converter import ConversionResult, convert_batch, discover_arw_files
+from converter import BatchResult, ConversionResult, convert_batch, discover_arw_files
 from ui_design import COLORS, LAYOUT, RADIUS, STEP_VISUALS, WINDOW_ALPHA, WINDOW_GEOMETRY, WINDOW_MIN_SIZE, font
 
 
@@ -29,9 +29,13 @@ class RawConverterApp(ctk.CTk):
         self.export_dir: Path | None = None
         self.result_queue: Queue[ConversionResult | tuple[str, object]] = Queue()
         self.worker_thread: Thread | None = None
+        self.cancel_event = Event()
+        self.conversion_state = "ready"
         self.completed_count = 0
         self.success_count = 0
+        self.skipped_count = 0
         self.failure_count = 0
+        self.cancelled_count = 0
         self.controls_enabled = True
         self.source_modal: ctk.CTkToplevel | None = None
 
@@ -109,8 +113,6 @@ class RawConverterApp(ctk.CTk):
             parent,
             corner_radius=RADIUS["bubble_section"],
             fg_color=COLORS["step_section"],
-            border_width=1,
-            border_color=COLORS["border"],
         )
         steps.grid(row=1, column=0, padx=LAYOUT["section_pad_x"], pady=LAYOUT["steps_pad_y"], sticky="ew")
         for column in range(3):
@@ -161,10 +163,15 @@ class RawConverterApp(ctk.CTk):
             border_width=1,
             border_color=COLORS["border"],
         )
+        horizontal_pad = {
+            0: (0, LAYOUT["step_card_pad"]),
+            1: LAYOUT["step_card_pad"],
+            2: (LAYOUT["step_card_pad"], 0),
+        }[column]
         card.grid(
             row=0,
             column=column,
-            padx=LAYOUT["step_card_pad"],
+            padx=horizontal_pad,
             pady=LAYOUT["step_card_pad"],
             sticky="nsew",
         )
@@ -263,13 +270,30 @@ class RawConverterApp(ctk.CTk):
         )
         self.current_label.grid(row=0, column=0, sticky="ew")
 
+        self.stop_button = ctk.CTkButton(
+            progress_header,
+            text="Stop",
+            command=self._request_stop,
+            width=84,
+            height=34,
+            corner_radius=RADIUS["button"],
+            fg_color=COLORS["card"],
+            hover_color=COLORS["panel_hover"],
+            border_width=1,
+            border_color=COLORS["border_done"],
+            text_color=COLORS["text"],
+            font=font(13, "bold"),
+        )
+        self.stop_button.grid(row=0, column=1, padx=(12, 16), sticky="e")
+        self.stop_button.grid_remove()
+
         self.stats_label = ctk.CTkLabel(
             progress_header,
-            text="0 total   0 done   0 failed   0%",
+            text="0 total   0 done   0 skipped   0 failed   0%",
             text_color=COLORS["muted"],
             font=font(13),
         )
-        self.stats_label.grid(row=0, column=1, sticky="e")
+        self.stats_label.grid(row=0, column=2, sticky="e")
 
         self.progress_bar = ctk.CTkProgressBar(
             progress_panel,
@@ -302,7 +326,7 @@ class RawConverterApp(ctk.CTk):
             border_width=1,
             border_color=COLORS["footer_border"],
         )
-        footer.grid(row=3, column=0, padx=0, pady=0, sticky="ew")
+        footer.grid(row=3, column=0, padx=LAYOUT["section_pad_x"], pady=LAYOUT["footer_outer_pad_y"], sticky="ew")
         footer.grid_columnconfigure(0, weight=1)
 
         left_footer = ctk.CTkLabel(
@@ -420,6 +444,7 @@ class RawConverterApp(ctk.CTk):
             return
 
         self.export_dir = Path(folder)
+        self._reset_progress()
         self._refresh_step_states()
         self._write_log(f"Export folder: {self.export_dir}", replace=not self.selected_files)
 
@@ -442,8 +467,11 @@ class RawConverterApp(ctk.CTk):
             return
 
         self._reset_progress()
+        self.cancel_event.clear()
+        self.conversion_state = "converting"
         self._set_controls_enabled(False)
-        self._refresh_step_states(converting=True)
+        self._set_stop_button_active(True)
+        self._refresh_step_states()
         self.current_label.configure(text="Starting conversion...")
         self._write_log("Starting conversion...\n", replace=True)
 
@@ -457,6 +485,7 @@ class RawConverterApp(ctk.CTk):
             self.selected_files,
             self.export_dir,
             progress_callback=lambda item: self.result_queue.put(item),
+            cancel_event=self.cancel_event,
         )
         self.result_queue.put(("complete", result))
 
@@ -465,7 +494,8 @@ class RawConverterApp(ctk.CTk):
             while True:
                 item = self.result_queue.get_nowait()
                 if isinstance(item, tuple) and item[0] == "complete":
-                    self._finish_conversion()
+                    assert isinstance(item[1], BatchResult)
+                    self._finish_conversion(item[1])
                     continue
 
                 assert isinstance(item, ConversionResult)
@@ -477,29 +507,60 @@ class RawConverterApp(ctk.CTk):
 
     def _record_result(self, result: ConversionResult) -> None:
         self.completed_count += 1
-        if result.success:
+        if result.status == "converted":
             self.success_count += 1
             message = f"Created {result.output_path}"
+        elif result.status == "skipped":
+            self.skipped_count += 1
+            message = f"Skipped {result.input_path.name}: JPG already exists"
+        elif result.status == "cancelled":
+            self.cancelled_count += 1
+            message = f"Cancelled {result.input_path.name}"
         else:
             self.failure_count += 1
             message = f"Failed {result.input_path.name}: {result.error}"
 
-        self.current_label.configure(text=f"Converting {self.completed_count} of {len(self.selected_files)}")
+        if self.conversion_state == "cancelled":
+            self.current_label.configure(text=f"Stopping after active files... {self.completed_count} of {len(self.selected_files)}")
+        else:
+            self.current_label.configure(text=f"Converting {self.completed_count} of {len(self.selected_files)}")
         self._update_progress()
         self._write_log(message)
 
-    def _finish_conversion(self) -> None:
+    def _finish_conversion(self, batch_result: BatchResult) -> None:
         self._set_controls_enabled(True)
-        self.current_label.configure(text=f"Finished: {self.success_count} converted, {self.failure_count} failed.")
+        self._set_stop_button_active(False)
+        if batch_result.cancelled or self.cancel_event.is_set():
+            self.conversion_state = "cancelled"
+            self.current_label.configure(
+                text=(
+                    f"Cancelled: {self.success_count} converted, "
+                    f"{self.skipped_count} skipped, {self.failure_count} failed."
+                )
+            )
+        else:
+            self.conversion_state = "completed"
+            self.current_label.configure(
+                text=(
+                    f"Finished: {self.success_count} converted, "
+                    f"{self.skipped_count} skipped, {self.failure_count} failed."
+                )
+            )
         self._refresh_step_states()
         self._update_progress()
 
     def _reset_progress(self) -> None:
+        self.conversion_state = "ready"
+        self.cancel_event.clear()
         self.completed_count = 0
         self.success_count = 0
+        self.skipped_count = 0
         self.failure_count = 0
+        self.cancelled_count = 0
         self.progress_bar.set(0)
         self.current_label.configure(text="Ready")
+        if hasattr(self, "stop_button"):
+            self._set_stop_button_active(False)
         self._update_progress()
 
     def _update_progress(self) -> None:
@@ -510,12 +571,14 @@ class RawConverterApp(ctk.CTk):
             text=(
                 f"{total} total   "
                 f"{self.success_count} done   "
+                f"{self.skipped_count} skipped   "
                 f"{self.failure_count} failed   "
+                f"{self.cancelled_count} cancelled   "
                 f"{round(progress * 100)}%"
             )
         )
 
-    def _refresh_step_states(self, converting: bool = False) -> None:
+    def _refresh_step_states(self) -> None:
         source_done = bool(self.selected_files)
         export_done = self.export_dir is not None
 
@@ -526,9 +589,15 @@ class RawConverterApp(ctk.CTk):
         )
         export_status = f"Exports to: {self.export_dir.name}" if export_done and self.export_dir else "Select destination"
 
-        if converting:
+        if self.conversion_state == "converting":
             active_key = "convert"
             convert_status = "Converting..."
+        elif self.conversion_state == "cancelled":
+            active_key = None
+            convert_status = "Cancelled"
+        elif self.conversion_state == "completed":
+            active_key = None
+            convert_status = "Complete"
         elif not source_done:
             active_key = "source"
             convert_status = "Ready after source and export"
@@ -546,7 +615,11 @@ class RawConverterApp(ctk.CTk):
         for key, card in self.step_cards.items():
             badge = self.step_badges[key]
             is_active = key == active_key
-            is_done = (key == "source" and source_done) or (key == "export" and export_done)
+            is_done = (
+                (key == "source" and source_done)
+                or (key == "export" and export_done)
+                or (key == "convert" and self.conversion_state in {"completed", "cancelled"})
+            )
             visual = STEP_VISUALS["active"] if is_active else STEP_VISUALS["done"] if is_done else STEP_VISUALS["idle"]
             card.configure(border_color=visual["border"], fg_color=visual["card_fg"])
             badge.configure(bg=visual["card_fg"])
@@ -562,6 +635,26 @@ class RawConverterApp(ctk.CTk):
             card.configure(cursor=cursor)
             for child in card.winfo_children():
                 child.configure(cursor=cursor)
+
+    def _set_stop_button_active(self, active: bool) -> None:
+        if active:
+            self.stop_button.configure(state="normal", text="Stop")
+            self.stop_button.grid()
+            return
+
+        self.stop_button.configure(state="disabled", text="Stop")
+        self.stop_button.grid_remove()
+
+    def _request_stop(self) -> None:
+        if self.conversion_state != "converting" or self.cancel_event.is_set():
+            return
+
+        self.cancel_event.set()
+        self.conversion_state = "cancelled"
+        self.stop_button.configure(state="disabled", text="Stopping")
+        self.current_label.configure(text="Stopping after active files...")
+        self._refresh_step_states()
+        self._write_log("Stop requested. Active conversions will finish; queued files will be cancelled.")
 
     def _show_settings(self) -> None:
         messagebox.showinfo(

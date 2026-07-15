@@ -1,33 +1,40 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import os
 from pathlib import Path
-from threading import Lock
-from typing import Callable
+from threading import Event
+from typing import TYPE_CHECKING, Callable, Literal
 from uuid import uuid4
 
-import rawpy
-from PIL import Image
+if TYPE_CHECKING:
+    from PIL import Image
 
 
 ProgressCallback = Callable[["ConversionResult"], None]
+ConversionStatus = Literal["converted", "skipped", "failed", "cancelled"]
 
 
 @dataclass(frozen=True)
 class ConversionResult:
     input_path: Path
     output_path: Path | None
-    success: bool
+    status: ConversionStatus
     error: str | None = None
+
+    @property
+    def success(self) -> bool:
+        return self.status == "converted"
 
 
 @dataclass(frozen=True)
 class BatchResult:
     total: int
     succeeded: int
+    skipped: int
     failed: int
+    cancelled: int
     results: tuple[ConversionResult, ...]
 
 
@@ -48,19 +55,8 @@ def discover_arw_files(path: Path) -> list[Path]:
 
 
 def make_output_path(input_path: Path, export_dir: Path) -> Path:
-    """Create a non-overwriting JPG path for one input file."""
-    export_dir = Path(export_dir)
-    candidate = export_dir / f"{Path(input_path).stem}.jpg"
-
-    if not candidate.exists():
-        return candidate
-
-    index = 1
-    while True:
-        candidate = export_dir / f"{Path(input_path).stem}-{index}.jpg"
-        if not candidate.exists():
-            return candidate
-        index += 1
+    """Create the normal JPG path for one input file."""
+    return Path(export_dir) / f"{Path(input_path).stem}.jpg"
 
 
 def convert_arw_to_jpg(input_path: Path, output_path: Path, quality: int = 100) -> Path:
@@ -72,6 +68,9 @@ def convert_arw_to_jpg(input_path: Path, output_path: Path, quality: int = 100) 
 
     if not input_path.is_file():
         raise FileNotFoundError(input_path)
+
+    import rawpy
+    from PIL import Image
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -97,68 +96,130 @@ def convert_batch(
     progress_callback: ProgressCallback | None = None,
     quality: int = 100,
     max_workers: int | None = None,
+    cancel_event: Event | None = None,
+    skip_existing: bool = True,
 ) -> BatchResult:
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
 
-    planned_outputs = _plan_output_paths(inputs, export_dir)
+    planned_outputs, initial_results = _plan_output_paths(inputs, export_dir, skip_existing=skip_existing)
     worker_count = max_workers or min(4, max(1, (os.cpu_count() or 1) - 1))
-    worker_count = min(worker_count, max(1, len(inputs)))
+    worker_count = min(worker_count, max(1, len(planned_outputs)))
     results: list[ConversionResult] = []
-    results_lock = Lock()
 
     def run_one(input_path: Path, output_path: Path) -> ConversionResult:
+        if cancel_event is not None and cancel_event.is_set():
+            return ConversionResult(input_path=input_path, output_path=output_path, status="cancelled")
+
         try:
             created_path = convert_arw_to_jpg(input_path, output_path, quality=quality)
-            return ConversionResult(input_path=input_path, output_path=created_path, success=True)
+            return ConversionResult(input_path=input_path, output_path=created_path, status="converted")
         except Exception as exc:  # noqa: BLE001 - batch conversion should continue per file.
             return ConversionResult(
                 input_path=input_path,
                 output_path=output_path,
-                success=False,
+                status="failed",
                 error=str(exc),
             )
 
     if not inputs:
-        return BatchResult(total=0, succeeded=0, failed=0, results=())
+        return _build_batch_result([])
+
+    for result in initial_results:
+        results.append(result)
+        if progress_callback is not None:
+            progress_callback(result)
+
+    if not planned_outputs:
+        return _build_batch_result(results)
+
+    planned_index = 0
+    futures: dict[Future[ConversionResult], tuple[Path, Path]] = {}
 
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        futures = [
-            executor.submit(run_one, input_path, output_path)
-            for input_path, output_path in planned_outputs
-        ]
+        while planned_index < len(planned_outputs) and len(futures) < worker_count:
+            input_path, output_path = planned_outputs[planned_index]
+            futures[executor.submit(run_one, input_path, output_path)] = (input_path, output_path)
+            planned_index += 1
 
-        for future in as_completed(futures):
-            result = future.result()
-            with results_lock:
+        while futures:
+            done, _ = wait(futures, return_when=FIRST_COMPLETED)
+            for future in done:
+                futures.pop(future)
+                result = future.result()
                 results.append(result)
-            if progress_callback is not None:
-                progress_callback(result)
+                if progress_callback is not None:
+                    progress_callback(result)
 
+            if cancel_event is not None and cancel_event.is_set():
+                break
+
+            while planned_index < len(planned_outputs) and len(futures) < worker_count:
+                input_path, output_path = planned_outputs[planned_index]
+                futures[executor.submit(run_one, input_path, output_path)] = (input_path, output_path)
+                planned_index += 1
+
+        for future, (input_path, output_path) in futures.items():
+            if future.cancel():
+                result = ConversionResult(input_path=input_path, output_path=output_path, status="cancelled")
+                results.append(result)
+                if progress_callback is not None:
+                    progress_callback(result)
+
+        for future, _ in list(futures.items()):
+            if not future.cancelled():
+                result = future.result()
+                results.append(result)
+                if progress_callback is not None:
+                    progress_callback(result)
+
+    for input_path, output_path in planned_outputs[planned_index:]:
+        result = ConversionResult(input_path=input_path, output_path=output_path, status="cancelled")
+        results.append(result)
+        if progress_callback is not None:
+            progress_callback(result)
+
+    return _build_batch_result(results)
+
+
+def _build_batch_result(results: list[ConversionResult]) -> BatchResult:
     ordered_results = tuple(sorted(results, key=lambda item: str(item.input_path).lower()))
-    succeeded = sum(1 for result in ordered_results if result.success)
-    failed = len(ordered_results) - succeeded
+    succeeded = sum(1 for result in ordered_results if result.status == "converted")
+    skipped = sum(1 for result in ordered_results if result.status == "skipped")
+    cancelled = sum(1 for result in ordered_results if result.status == "cancelled")
+    failed = sum(1 for result in ordered_results if result.status == "failed")
 
     return BatchResult(
         total=len(ordered_results),
         succeeded=succeeded,
+        skipped=skipped,
         failed=failed,
+        cancelled=cancelled,
         results=ordered_results,
     )
 
 
-def _plan_output_paths(inputs: list[Path], export_dir: Path) -> list[tuple[Path, Path]]:
+def _plan_output_paths(
+    inputs: list[Path],
+    export_dir: Path,
+    skip_existing: bool = True,
+) -> tuple[list[tuple[Path, Path]], list[ConversionResult]]:
     reserved: set[Path] = set()
     planned: list[tuple[Path, Path]] = []
+    skipped: list[ConversionResult] = []
 
     for input_path in inputs:
         output_path = make_output_path(input_path, export_dir)
+        if skip_existing and Path(input_path).suffix.lower() == ".arw" and output_path.exists():
+            skipped.append(ConversionResult(input_path=Path(input_path), output_path=output_path, status="skipped"))
+            continue
+
         while output_path in reserved:
             output_path = _increment_output_path(output_path)
         reserved.add(output_path)
         planned.append((Path(input_path), output_path))
 
-    return planned
+    return planned, skipped
 
 
 def _increment_output_path(path: Path) -> Path:

@@ -45,6 +45,7 @@ LAYOUT = {
     "step_title_gap": 0,
     "step_badge_size": 28,
     "progress_pad_y": (0, 18),
+    "footer_outer_pad_y": (0, 16),
     "footer_pad_y": 14,
 }
 
@@ -52,7 +53,7 @@ RADIUS = {
     "shell": 18,
     "section": 16,
     "bubble_section": 26,
-    "step_card": 28,
+    "step_card": 16,
     "badge": 14,
     "button": 10,
     "log": 12,
