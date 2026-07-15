@@ -24,6 +24,7 @@ ZOOM_MIN = 0.25
 ZOOM_MAX = 4.0
 ZOOM_STEP = 0.25
 WHITE_BALANCE_OPTIONS = ("camera", "auto")
+DEFAULT_FLOAT_TOLERANCE = 0.000001
 
 
 class RawEditorApp(ctk.CTk):
@@ -458,7 +459,18 @@ class RawEditorApp(ctk.CTk):
 
     @staticmethod
     def _settings_are_default(settings: EditSettings | None) -> bool:
-        return settings is None or settings == EditSettings()
+        if settings is None:
+            return True
+
+        default = EditSettings()
+        for spec in SLIDERS:
+            if abs(float(getattr(settings, spec.key)) - float(getattr(default, spec.key))) > DEFAULT_FLOAT_TOLERANCE:
+                return False
+
+        return (
+            settings.white_balance == default.white_balance
+            and settings.noise_reduction == default.noise_reduction
+        )
 
     def _can_copy_file_settings(self, path: Path) -> bool:
         return self.controls_enabled and not self._settings_are_default(self._get_file_settings(path))
@@ -584,8 +596,10 @@ class RawEditorApp(ctk.CTk):
 
     def _reset_all(self) -> None:
         self._commit_pending_history()
-        for history in self.histories.values():
-            history.commit(EditSettings())
+        for path in self.selected_files:
+            self.histories.setdefault(path, EditHistory()).commit(EditSettings())
+        self.clipboard_settings = None
+        self.clipboard_source_file = None
         self._sync_controls_from_settings()
         self._schedule_preview(immediate=True)
         self._refresh_actions()

@@ -37,6 +37,13 @@ class EditorTests(unittest.TestCase):
 
         self.assertFalse(RawEditorApp._can_copy_file_settings(app, Path("first.ARW")))
 
+    def test_near_default_float_noise_is_not_copyable(self) -> None:
+        app = RawEditorApp.__new__(RawEditorApp)
+        app.controls_enabled = True
+        app.histories = {Path("first.ARW"): EditHistory(EditSettings(brightness=1.0000000001))}
+
+        self.assertFalse(RawEditorApp._can_copy_file_settings(app, Path("first.ARW")))
+
     def test_non_default_settings_are_copyable(self) -> None:
         app = RawEditorApp.__new__(RawEditorApp)
         app.controls_enabled = True
@@ -88,6 +95,28 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(set(app.file_export_vars), {Path("second.ARW")})
         self.assertIsNone(app.clipboard_source_file)
         app._select_file.assert_called_once_with(Path("second.ARW"))
+
+    def test_reset_all_resets_every_loaded_file_and_clears_clipboard(self) -> None:
+        app = RawEditorApp.__new__(RawEditorApp)
+        app.selected_files = [Path("first.ARW"), Path("second.ARW")]
+        app.active_file = Path("first.ARW")
+        app.histories = {
+            Path("first.ARW"): EditHistory(EditSettings(exposure=0.5)),
+            Path("second.ARW"): EditHistory(EditSettings(brightness=1.5)),
+        }
+        app.clipboard_settings = EditSettings(exposure=0.5)
+        app.clipboard_source_file = Path("first.ARW")
+        app._commit_pending_history = mock.Mock()
+        app._sync_controls_from_settings = mock.Mock()
+        app._schedule_preview = mock.Mock()
+        app._refresh_actions = mock.Mock()
+
+        RawEditorApp._reset_all(app)
+
+        self.assertEqual(app.histories[Path("first.ARW")].current, EditSettings())
+        self.assertEqual(app.histories[Path("second.ARW")].current, EditSettings())
+        self.assertIsNone(app.clipboard_settings)
+        self.assertIsNone(app.clipboard_source_file)
 
     def test_edit_settings_defaults_are_neutral(self) -> None:
         settings = EditSettings()
