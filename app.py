@@ -9,7 +9,7 @@ from typing import Callable
 
 import customtkinter as ctk
 
-from converter import BatchResult, ConversionResult, convert_batch, discover_arw_files
+from converter import BatchResult, ConversionResult, convert_batch, discover_arw_files, select_recent_unconverted_arws
 from ui_design import COLORS, LAYOUT, RADIUS, STEP_VISUALS, WINDOW_ALPHA, WINDOW_GEOMETRY, WINDOW_MIN_SIZE, font
 
 
@@ -26,6 +26,7 @@ class RawConverterApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.selected_files: list[Path] = []
+        self.conversion_files: list[Path] = []
         self.export_dir: Path | None = None
         self.result_queue: Queue[ConversionResult | tuple[str, object]] = Queue()
         self.worker_thread: Thread | None = None
@@ -37,7 +38,9 @@ class RawConverterApp(ctk.CTk):
         self.failure_count = 0
         self.cancelled_count = 0
         self.controls_enabled = True
-        self.source_modal: ctk.CTkToplevel | None = None
+        self.conversion_scope = "ALL files"
+        self.source_menu_default = "Choose source"
+        self.source_menu_actions = ["Select Files", "Select Folder"]
 
         self.step_cards: dict[str, ctk.CTkFrame] = {}
         self.step_badges: dict[str, tk.Canvas] = {}
@@ -125,8 +128,9 @@ class RawConverterApp(ctk.CTk):
             number="1",
             title="Choose ARW Source",
             status="Select files or a folder",
-            command=self._open_source_modal,
+            command=lambda: None,
         )
+        self._add_source_menu()
         self._create_step_card(
             steps,
             key="export",
@@ -245,6 +249,28 @@ class RawConverterApp(ctk.CTk):
         self.step_titles[key] = title_label
         self.step_statuses[key] = status_label
 
+    def _add_source_menu(self) -> None:
+        self.step_statuses["source"].grid_remove()
+        self.source_menu = ctk.CTkOptionMenu(
+            self.step_cards["source"],
+            values=self.source_menu_actions,
+            command=self._select_source_from_menu,
+            width=150,
+            height=30,
+            corner_radius=RADIUS["button"],
+            fg_color=COLORS["card"],
+            button_color=COLORS["panel_soft"],
+            button_hover_color=COLORS["panel_hover"],
+            dropdown_fg_color=COLORS["card"],
+            dropdown_hover_color=COLORS["panel_hover"],
+            dropdown_text_color=COLORS["text"],
+            text_color=COLORS["text"],
+            font=font(12, "bold"),
+            dropdown_font=font(12),
+        )
+        self.source_menu.set(self.source_menu_default)
+        self.source_menu.grid(row=1, column=1, padx=(0, 18), pady=(0, LAYOUT["step_card_inner_y"]), sticky="w")
+
     def _build_progress_panel(self, parent: ctk.CTkFrame) -> None:
         progress_panel = ctk.CTkFrame(
             parent,
@@ -261,14 +287,25 @@ class RawConverterApp(ctk.CTk):
         progress_header.grid(row=0, column=0, padx=24, pady=(22, 10), sticky="ew")
         progress_header.grid_columnconfigure(0, weight=1)
 
-        self.current_label = ctk.CTkLabel(
+        self.scope_menu = ctk.CTkOptionMenu(
             progress_header,
-            text="Ready",
-            anchor="w",
+            values=["ALL files", "Recent 50", "Recent 25", "Recent 10", "Recent 5"],
+            command=self._set_conversion_scope,
+            width=150,
+            height=34,
+            corner_radius=RADIUS["button"],
+            fg_color=COLORS["card"],
+            button_color=COLORS["panel_soft"],
+            button_hover_color=COLORS["panel_hover"],
+            dropdown_fg_color=COLORS["card"],
+            dropdown_hover_color=COLORS["panel_hover"],
+            dropdown_text_color=COLORS["text"],
             text_color=COLORS["text"],
-            font=font(17, "bold"),
+            font=font(13, "bold"),
+            dropdown_font=font(13),
         )
-        self.current_label.grid(row=0, column=0, sticky="ew")
+        self.scope_menu.set(self.conversion_scope)
+        self.scope_menu.grid(row=0, column=0, sticky="w")
 
         self.stop_button = ctk.CTkButton(
             progress_header,
@@ -331,7 +368,7 @@ class RawConverterApp(ctk.CTk):
 
         left_footer = ctk.CTkLabel(
             footer,
-            text="Secure processing   -    localized convertor ensures all ARW files are processed on your device",
+            text="© 2026 Christopher Chang. GitHub: ChrisChang8",
             text_color=COLORS["muted"],
             font=font(13),
         )
@@ -345,70 +382,19 @@ class RawConverterApp(ctk.CTk):
         )
         right_footer.grid(row=0, column=1, padx=24, pady=LAYOUT["footer_pad_y"], sticky="e")
 
-    def _open_source_modal(self) -> None:
+    def _select_source_from_menu(self, value: str) -> None:
         if not self.controls_enabled:
+            self._refresh_source_menu_label()
             return
 
-        if self.source_modal is not None and self.source_modal.winfo_exists():
-            self.source_modal.focus()
-            return
+        if value == "Select Files":
+            self._select_files_from_source_menu()
+        elif value == "Select Folder":
+            self._select_folder_from_source_menu()
 
-        modal = ctk.CTkToplevel(self)
-        modal.title("Choose ARW Source")
-        modal.geometry("420x220")
-        modal.resizable(False, False)
-        modal.configure(fg_color=COLORS["bg"])
-        modal.transient(self)
-        modal.grab_set()
-        for column in range(2):
-            modal.grid_columnconfigure(column, weight=1, uniform="source")
-        self.source_modal = modal
+        self._refresh_source_menu_label()
 
-        title = ctk.CTkLabel(
-            modal,
-            text="Choose ARW Source",
-            text_color=COLORS["text"],
-            font=font(22, "bold"),
-        )
-        title.grid(row=0, column=0, columnspan=2, padx=24, pady=(24, 6), sticky="w")
-
-        subtitle = ctk.CTkLabel(
-            modal,
-            text="Select individual ARW files or scan one folder.",
-            text_color=COLORS["muted"],
-            font=font(13),
-        )
-        subtitle.grid(row=1, column=0, columnspan=2, padx=24, pady=(0, 22), sticky="w")
-
-        files_button = self._modal_button(modal, "Select Files", self._select_files_from_modal)
-        files_button.grid(row=2, column=0, padx=(24, 8), pady=(0, 24), sticky="ew")
-
-        folder_button = self._modal_button(modal, "Select Folder", self._select_folder_from_modal)
-        folder_button.grid(row=2, column=1, padx=(8, 24), pady=(0, 24), sticky="ew")
-
-    def _modal_button(self, parent: ctk.CTkToplevel, text: str, command: Callable[[], None]) -> ctk.CTkButton:
-        return ctk.CTkButton(
-            parent,
-            text=text,
-            command=command,
-            height=54,
-            corner_radius=RADIUS["log"],
-            fg_color=COLORS["card"],
-            hover_color=COLORS["modal_button_hover"],
-            border_width=1,
-            border_color=COLORS["border_done"],
-            text_color=COLORS["text"],
-            font=font(15, "bold"),
-        )
-
-    def _close_source_modal(self) -> None:
-        if self.source_modal is not None and self.source_modal.winfo_exists():
-            self.source_modal.grab_release()
-            self.source_modal.destroy()
-        self.source_modal = None
-
-    def _select_files_from_modal(self) -> None:
-        self._close_source_modal()
+    def _select_files_from_source_menu(self) -> None:
         filenames = filedialog.askopenfilenames(
             title="Select ARW files",
             filetypes=[("Sony RAW files", "*.arw *.ARW"), ("All files", "*.*")],
@@ -417,8 +403,7 @@ class RawConverterApp(ctk.CTk):
         if files:
             self._set_selected_files(files)
 
-    def _select_folder_from_modal(self) -> None:
-        self._close_source_modal()
+    def _select_folder_from_source_menu(self) -> None:
         folder = filedialog.askdirectory(title="Select folder containing ARW files")
         if not folder:
             return
@@ -452,6 +437,7 @@ class RawConverterApp(ctk.CTk):
         self.selected_files = files
         self._reset_progress()
         self._refresh_step_states()
+        self._refresh_source_menu_label()
         self._write_log(f"Source ready: {len(files)} ARW file{'s' if len(files) != 1 else ''}.", replace=True)
 
     def _start_conversion(self) -> None:
@@ -466,23 +452,33 @@ class RawConverterApp(ctk.CTk):
             messagebox.showwarning("No export folder", "Choose an export folder before converting.")
             return
 
+        conversion_files = self._get_conversion_files()
+        if not conversion_files:
+            messagebox.showinfo(
+                "No unconverted ARW files",
+                f"{self.conversion_scope} did not find any ARW files that still need JPG exports.",
+            )
+            return
+
         self._reset_progress()
+        self.conversion_files = conversion_files
         self.cancel_event.clear()
         self.conversion_state = "converting"
         self._set_controls_enabled(False)
         self._set_stop_button_active(True)
         self._refresh_step_states()
-        self.current_label.configure(text="Starting conversion...")
+        self._set_scope_menu_enabled(False)
+        self._update_progress()
         self._write_log("Starting conversion...\n", replace=True)
 
-        self.worker_thread = Thread(target=self._run_conversion, daemon=True)
+        self.worker_thread = Thread(target=self._run_conversion, args=(conversion_files,), daemon=True)
         self.worker_thread.start()
 
-    def _run_conversion(self) -> None:
+    def _run_conversion(self, inputs: list[Path]) -> None:
         assert self.export_dir is not None
 
         result = convert_batch(
-            self.selected_files,
+            inputs,
             self.export_dir,
             progress_callback=lambda item: self.result_queue.put(item),
             cancel_event=self.cancel_event,
@@ -520,51 +516,38 @@ class RawConverterApp(ctk.CTk):
             self.failure_count += 1
             message = f"Failed {result.input_path.name}: {result.error}"
 
-        if self.conversion_state == "cancelled":
-            self.current_label.configure(text=f"Stopping after active files... {self.completed_count} of {len(self.selected_files)}")
-        else:
-            self.current_label.configure(text=f"Converting {self.completed_count} of {len(self.selected_files)}")
         self._update_progress()
         self._write_log(message)
 
     def _finish_conversion(self, batch_result: BatchResult) -> None:
         self._set_controls_enabled(True)
         self._set_stop_button_active(False)
+        self._set_scope_menu_enabled(True)
         if batch_result.cancelled or self.cancel_event.is_set():
             self.conversion_state = "cancelled"
-            self.current_label.configure(
-                text=(
-                    f"Cancelled: {self.success_count} converted, "
-                    f"{self.skipped_count} skipped, {self.failure_count} failed."
-                )
-            )
         else:
             self.conversion_state = "completed"
-            self.current_label.configure(
-                text=(
-                    f"Finished: {self.success_count} converted, "
-                    f"{self.skipped_count} skipped, {self.failure_count} failed."
-                )
-            )
         self._refresh_step_states()
         self._update_progress()
 
     def _reset_progress(self) -> None:
         self.conversion_state = "ready"
         self.cancel_event.clear()
+        self.conversion_files = []
         self.completed_count = 0
         self.success_count = 0
         self.skipped_count = 0
         self.failure_count = 0
         self.cancelled_count = 0
         self.progress_bar.set(0)
-        self.current_label.configure(text="Ready")
         if hasattr(self, "stop_button"):
             self._set_stop_button_active(False)
+        if hasattr(self, "scope_menu"):
+            self._set_scope_menu_enabled(True)
         self._update_progress()
 
     def _update_progress(self) -> None:
-        total = len(self.selected_files)
+        total = len(self.conversion_files) if self.conversion_files else len(self.selected_files)
         progress = self.completed_count / total if total else 0
         self.progress_bar.set(progress)
         self.stats_label.configure(
@@ -635,6 +618,38 @@ class RawConverterApp(ctk.CTk):
             card.configure(cursor=cursor)
             for child in card.winfo_children():
                 child.configure(cursor=cursor)
+        if hasattr(self, "source_menu"):
+            self.source_menu.configure(state="normal" if enabled else "disabled")
+
+    def _refresh_source_menu_label(self) -> None:
+        if not hasattr(self, "source_menu"):
+            return
+
+        if self.selected_files:
+            source_label = f"{len(self.selected_files)} ARW file{'s' if len(self.selected_files) != 1 else ''}"
+        else:
+            source_label = self.source_menu_default
+
+        self.source_menu.configure(values=[source_label, *self.source_menu_actions])
+        self.source_menu.set(source_label)
+
+    def _set_scope_menu_enabled(self, enabled: bool) -> None:
+        self.scope_menu.configure(state="normal" if enabled else "disabled")
+
+    def _set_conversion_scope(self, value: str) -> None:
+        self.conversion_scope = value
+        self._reset_progress()
+
+    def _get_conversion_files(self) -> list[Path]:
+        if self.export_dir is None:
+            return []
+
+        if self.conversion_scope == "ALL files":
+            return list(self.selected_files)
+
+        limit_text = self.conversion_scope.rsplit(" ", 1)[-1]
+        limit = int(limit_text)
+        return select_recent_unconverted_arws(self.selected_files, self.export_dir, limit)
 
     def _set_stop_button_active(self, active: bool) -> None:
         if active:
@@ -652,7 +667,6 @@ class RawConverterApp(ctk.CTk):
         self.cancel_event.set()
         self.conversion_state = "cancelled"
         self.stop_button.configure(state="disabled", text="Stopping")
-        self.current_label.configure(text="Stopping after active files...")
         self._refresh_step_states()
         self._write_log("Stop requested. Active conversions will finish; queued files will be cancelled.")
 

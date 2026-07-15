@@ -59,6 +59,19 @@ def make_output_path(input_path: Path, export_dir: Path) -> Path:
     return Path(export_dir) / f"{Path(input_path).stem}.jpg"
 
 
+def select_recent_unconverted_arws(inputs: list[Path], export_dir: Path, limit: int) -> list[Path]:
+    """Return up to limit newest ARW files whose normal JPG output does not exist."""
+    export_dir = Path(export_dir)
+    arw_files = [Path(input_path) for input_path in inputs if Path(input_path).suffix.lower() == ".arw"]
+    candidates = [
+        input_path
+        for input_path in arw_files
+        if not make_output_path(input_path, export_dir).exists()
+    ]
+
+    return sorted(candidates, key=lambda item: (-item.stat().st_mtime, str(item).lower()))[:limit]
+
+
 def convert_arw_to_jpg(input_path: Path, output_path: Path, quality: int = 100) -> Path:
     input_path = Path(input_path)
     output_path = Path(output_path)

@@ -1,12 +1,20 @@
 from pathlib import Path
 from threading import Event
+import os
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import converter
-from converter import convert_arw_to_jpg, convert_batch, discover_arw_files, make_output_path, _save_jpeg_with_fallback
+from converter import (
+    _save_jpeg_with_fallback,
+    convert_arw_to_jpg,
+    convert_batch,
+    discover_arw_files,
+    make_output_path,
+    select_recent_unconverted_arws,
+)
 
 
 class ConverterTests(unittest.TestCase):
@@ -42,6 +50,62 @@ class ConverterTests(unittest.TestCase):
             output_path = make_output_path(Path("photo.ARW"), export_dir)
 
         self.assertEqual(output_path.name, "photo.jpg")
+
+    def test_select_recent_unconverted_arws_returns_newest_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oldest = root / "oldest.ARW"
+            newest = root / "newest.ARW"
+            middle = root / "middle.ARW"
+            for path, timestamp in ((oldest, 100), (newest, 300), (middle, 200)):
+                path.write_bytes(b"raw")
+                os.utime(path, (timestamp, timestamp))
+
+            files = select_recent_unconverted_arws([oldest, newest, middle], root, 2)
+
+        self.assertEqual([file.name for file in files], ["newest.ARW", "middle.ARW"])
+
+    def test_select_recent_unconverted_arws_skips_existing_and_fills_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = root / "first.ARW"
+            second = root / "second.ARW"
+            third = root / "third.ARW"
+            for path, timestamp in ((first, 300), (second, 200), (third, 100)):
+                path.write_bytes(b"raw")
+                os.utime(path, (timestamp, timestamp))
+            (root / "first.jpg").write_bytes(b"jpg")
+
+            files = select_recent_unconverted_arws([first, second, third], root, 2)
+
+        self.assertEqual([file.name for file in files], ["second.ARW", "third.ARW"])
+
+    def test_select_recent_unconverted_arws_returns_available_when_under_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            converted = root / "converted.ARW"
+            remaining = root / "remaining.ARW"
+            for path, timestamp in ((converted, 200), (remaining, 100)):
+                path.write_bytes(b"raw")
+                os.utime(path, (timestamp, timestamp))
+            (root / "converted.jpg").write_bytes(b"jpg")
+
+            files = select_recent_unconverted_arws([converted, remaining], root, 5)
+
+        self.assertEqual([file.name for file in files], ["remaining.ARW"])
+
+    def test_select_recent_unconverted_arws_uses_path_tie_breaker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            b_file = root / "b.ARW"
+            a_file = root / "a.ARW"
+            for path in (b_file, a_file):
+                path.write_bytes(b"raw")
+                os.utime(path, (100, 100))
+
+            files = select_recent_unconverted_arws([b_file, a_file], root, 2)
+
+        self.assertEqual([file.name for file in files], ["a.ARW", "b.ARW"])
 
     def test_convert_batch_skips_existing_jpg_without_duplicate_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
