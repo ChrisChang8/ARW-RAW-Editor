@@ -51,7 +51,7 @@ class EditorTests(unittest.TestCase):
                 EditSettings(
                     exposure=1.0,
                     highlight_recovery=0.5,
-                    white_balance="custom",
+                    white_balance="auto",
                     temperature=1.2,
                     tint=0.9,
                     noise_reduction="medium",
@@ -61,8 +61,9 @@ class EditorTests(unittest.TestCase):
 
         self.assertEqual(params["exp_shift"], 2.0)
         self.assertEqual(params["exp_preserve_highlights"], 0.5)
+        self.assertTrue(params["use_auto_wb"])
         self.assertTrue(params["half_size"])
-        self.assertEqual(params["user_wb"], (1.2, 1.0, 0.9, 1.0))
+        self.assertNotIn("user_wb", params)
         self.assertEqual(params["fbdd_noise_reduction"], "full")
 
     def test_edit_history_undo_redo_and_clears_redo_after_new_edit(self) -> None:
@@ -93,6 +94,46 @@ class EditorTests(unittest.TestCase):
 
         self.assertEqual(edited.mode, "RGB")
         self.assertEqual(edited.size, (4, 4))
+
+    def test_temperature_and_tint_visibly_shift_color_channels(self) -> None:
+        image = Image.new("RGB", (2, 2), (100, 100, 100))
+
+        edited = apply_postprocess_edits(image, EditSettings(temperature=1.5, tint=1.4))
+
+        red, green, blue = edited.getpixel((0, 0))
+        self.assertGreater(red, blue)
+        self.assertGreater(red, green)
+
+    def test_highlight_recovery_darkens_bright_pixels(self) -> None:
+        image = Image.new("RGB", (2, 2), (245, 245, 245))
+
+        edited = apply_postprocess_edits(image, EditSettings(highlight_recovery=1.0))
+
+        self.assertLess(edited.getpixel((0, 0))[0], 245)
+
+    def test_noise_reduction_smooths_isolated_pixel_noise(self) -> None:
+        image = Image.new("RGB", (3, 3), (100, 100, 100))
+        image.putpixel((1, 1), (255, 255, 255))
+
+        edited = apply_postprocess_edits(image, EditSettings(noise_reduction="light"))
+
+        self.assertEqual(edited.getpixel((1, 1)), (100, 100, 100))
+
+    def test_sharpness_boost_changes_edge_pixels(self) -> None:
+        image = Image.new("RGB", (5, 5), (40, 40, 40))
+        for x in range(3, 5):
+            for y in range(5):
+                image.putpixel((x, y), (180, 180, 180))
+
+        edited = apply_postprocess_edits(image, EditSettings(sharpness=3.0))
+
+        self.assertNotEqual(edited.tobytes(), image.tobytes())
+
+    def test_preview_zoom_clamps_to_supported_range_and_step(self) -> None:
+        self.assertEqual(RawEditorApp._clamp_preview_zoom(0.1), 0.25)
+        self.assertEqual(RawEditorApp._clamp_preview_zoom(4.8), 4.0)
+        self.assertEqual(RawEditorApp._clamp_preview_zoom(1.12), 1.0)
+        self.assertEqual(RawEditorApp._clamp_preview_zoom(1.13), 1.25)
 
 
 if __name__ == "__main__":
