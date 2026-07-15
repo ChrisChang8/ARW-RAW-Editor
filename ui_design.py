@@ -40,6 +40,8 @@ LAYOUT = {
     "section_pad_x": 32,
     "header_pad_y": (30, 22),
     "steps_pad_y": (0, 16),
+    "steps_height": 84,
+    "step_card_height": 68,
     "step_card_pad": 8,
     "step_card_inner_y": 10,
     "step_title_gap": 0,

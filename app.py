@@ -114,10 +114,13 @@ class RawConverterApp(ctk.CTk):
     def _build_steps(self, parent: ctk.CTkFrame) -> None:
         steps = ctk.CTkFrame(
             parent,
+            height=LAYOUT["steps_height"],
             corner_radius=RADIUS["bubble_section"],
             fg_color=COLORS["step_section"],
         )
         steps.grid(row=1, column=0, padx=LAYOUT["section_pad_x"], pady=LAYOUT["steps_pad_y"], sticky="ew")
+        steps.grid_propagate(False)
+        steps.grid_rowconfigure(0, minsize=LAYOUT["step_card_height"])
         for column in range(3):
             steps.grid_columnconfigure(column, weight=1, uniform="steps")
 
@@ -162,6 +165,7 @@ class RawConverterApp(ctk.CTk):
     ) -> None:
         card = ctk.CTkFrame(
             parent,
+            height=LAYOUT["step_card_height"],
             corner_radius=RADIUS["step_card"],
             fg_color=COLORS["card"],
             border_width=1,
@@ -179,6 +183,7 @@ class RawConverterApp(ctk.CTk):
             pady=LAYOUT["step_card_pad"],
             sticky="nsew",
         )
+        card.grid_propagate(False)
         card.grid_columnconfigure(1, weight=1)
 
         badge_size = LAYOUT["step_badge_size"]
@@ -228,6 +233,7 @@ class RawConverterApp(ctk.CTk):
             card,
             text=status,
             anchor="w",
+            width=190,
             height=18,
             text_color=COLORS["muted"],
             font=font(12),
@@ -322,11 +328,13 @@ class RawConverterApp(ctk.CTk):
             font=font(13, "bold"),
         )
         self.stop_button.grid(row=0, column=1, padx=(12, 16), sticky="e")
-        self.stop_button.grid_remove()
+        self._set_stop_button_active(False)
 
         self.stats_label = ctk.CTkLabel(
             progress_header,
             text="0 total   0 done   0 skipped   0 failed   0%",
+            width=380,
+            anchor="e",
             text_color=COLORS["muted"],
             font=font(13),
         )
@@ -450,6 +458,9 @@ class RawConverterApp(ctk.CTk):
 
         if self.export_dir is None:
             messagebox.showwarning("No export folder", "Choose an export folder before converting.")
+            return
+
+        if not self._validate_conversion_paths():
             return
 
         conversion_files = self._get_conversion_files()
@@ -651,14 +662,57 @@ class RawConverterApp(ctk.CTk):
         limit = int(limit_text)
         return select_recent_unconverted_arws(self.selected_files, self.export_dir, limit)
 
+    def _validate_conversion_paths(self) -> bool:
+        assert self.export_dir is not None
+
+        if not self.export_dir.is_dir():
+            messagebox.showerror(
+                "Export folder unavailable",
+                f"The export folder is no longer available:\n{self.export_dir}\n\nChoose an export folder again.",
+            )
+            self._write_log(f"Export folder unavailable: {self.export_dir}")
+            return False
+
+        invalid_files = [
+            input_path
+            for input_path in self.selected_files
+            if not input_path.is_file() or input_path.suffix.lower() != ".arw"
+        ]
+        if invalid_files:
+            preview = "\n".join(str(path) for path in invalid_files[:5])
+            remaining = len(invalid_files) - 5
+            if remaining > 0:
+                preview = f"{preview}\n... and {remaining} more"
+
+            messagebox.showerror(
+                "ARW source unavailable",
+                f"One or more selected ARW files are no longer available:\n{preview}\n\nChoose the ARW source again.",
+            )
+            self._write_log(f"ARW source unavailable: {invalid_files[0]}")
+            return False
+
+        return True
+
     def _set_stop_button_active(self, active: bool) -> None:
         if active:
-            self.stop_button.configure(state="normal", text="Stop")
-            self.stop_button.grid()
+            self.stop_button.configure(
+                state="normal",
+                text="Stop",
+                fg_color=COLORS["card"],
+                hover_color=COLORS["panel_hover"],
+                border_width=1,
+                text_color=COLORS["text"],
+            )
             return
 
-        self.stop_button.configure(state="disabled", text="Stop")
-        self.stop_button.grid_remove()
+        self.stop_button.configure(
+            state="disabled",
+            text="",
+            fg_color=COLORS["panel_soft"],
+            hover_color=COLORS["panel_soft"],
+            border_width=0,
+            text_color=COLORS["panel_soft"],
+        )
 
     def _request_stop(self) -> None:
         if self.conversion_state != "converting" or self.cancel_event.is_set():
