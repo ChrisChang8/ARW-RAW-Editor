@@ -9,6 +9,10 @@ from PIL import Image, ImageEnhance, ImageFilter
 from raw_editor.domain.models import EditSettings, PreviewResult
 
 
+RAWPY_DEFAULT_GAMMA = 2.222
+RAWPY_DEFAULT_GAMMA_SLOPE = 4.5
+
+
 def build_rawpy_postprocess_params(settings: EditSettings, preview: bool = False) -> dict[str, Any]:
     import rawpy
 
@@ -19,15 +23,21 @@ def build_rawpy_postprocess_params(settings: EditSettings, preview: bool = False
         "no_auto_bright": False,
         "output_color": rawpy.ColorSpace.sRGB,  # pyright: ignore[reportPrivateImportUsage]
         "output_bps": 8,
-        "exp_shift": 2 ** settings.exposure,
-        "exp_preserve_highlights": settings.highlight_recovery,
-        "bright": settings.brightness,
-        "gamma": (settings.gamma, 4.5),
-        "chromatic_aberration": (
+    }
+
+    if settings.exposure != 0.0:
+        params["exp_shift"] = 2 ** settings.exposure
+    if settings.highlight_recovery > 0.0:
+        params["exp_preserve_highlights"] = settings.highlight_recovery
+    if settings.brightness != 1.0:
+        params["bright"] = settings.brightness
+    if settings.gamma != 1.0:
+        params["gamma"] = (RAWPY_DEFAULT_GAMMA * settings.gamma, RAWPY_DEFAULT_GAMMA_SLOPE)
+    if settings.chromatic_aberration_red != 1.0 or settings.chromatic_aberration_blue != 1.0:
+        params["chromatic_aberration"] = (
             settings.chromatic_aberration_red,
             settings.chromatic_aberration_blue,
-        ),
-    }
+        )
 
     if settings.noise_reduction == "light":
         params["fbdd_noise_reduction"] = rawpy.FBDDNoiseReductionMode.Light

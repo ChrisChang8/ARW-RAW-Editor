@@ -154,6 +154,38 @@ class EditorTests(unittest.TestCase):
         self.assertNotIn("user_wb", params)
         self.assertEqual(params["fbdd_noise_reduction"], "full")
 
+    def test_neutral_rawpy_params_match_original_converter_tone(self) -> None:
+        fake_rawpy = SimpleNamespace(
+            ColorSpace=SimpleNamespace(sRGB="sRGB"),
+            FBDDNoiseReductionMode=SimpleNamespace(Light="light", Full="full"),
+        )
+
+        with mock.patch.dict("sys.modules", {"rawpy": fake_rawpy}):
+            params = build_rawpy_postprocess_params(EditSettings(), preview=False)
+
+        self.assertEqual(
+            params,
+            {
+                "use_camera_wb": True,
+                "use_auto_wb": False,
+                "half_size": False,
+                "no_auto_bright": False,
+                "output_color": "sRGB",
+                "output_bps": 8,
+            },
+        )
+
+    def test_gamma_slider_adjusts_around_rawpy_default_gamma(self) -> None:
+        fake_rawpy = SimpleNamespace(
+            ColorSpace=SimpleNamespace(sRGB="sRGB"),
+            FBDDNoiseReductionMode=SimpleNamespace(Light="light", Full="full"),
+        )
+
+        with mock.patch.dict("sys.modules", {"rawpy": fake_rawpy}):
+            params = build_rawpy_postprocess_params(EditSettings(gamma=0.5), preview=False)
+
+        self.assertEqual(params["gamma"], (1.111, 4.5))
+
     def test_edit_history_undo_redo_and_clears_redo_after_new_edit(self) -> None:
         history = EditHistory()
         first = EditSettings(exposure=0.5)

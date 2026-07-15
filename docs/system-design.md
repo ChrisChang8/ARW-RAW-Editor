@@ -46,6 +46,10 @@ White balance intentionally exposes only camera and auto modes. Temperature and 
 
 Preview rendering runs on a background thread and posts results back to the Tk event loop through a queue. Preview uses `rawpy.postprocess(half_size=True)` and then fits the image to the preview region. Full-size export uses the same settings with `half_size=False`.
 
+Neutral preview and export renders intentionally match the original converter's `rawpy.postprocess()` tone path: camera white balance, sRGB output, 8-bit output, LibRaw auto-bright enabled, and no forced exposure, brightness, gamma, highlight, or chromatic-aberration override. This keeps a freshly loaded ARW as close as possible to the original converter output and avoids the dark, high-contrast look caused by treating `gamma=1.0` as a rawpy gamma override.
+
+Edit settings are layered on only when they differ from neutral. Exposure, brightness, highlight preservation, gamma, chromatic aberration, and noise reduction are passed to `rawpy` conditionally. The gamma slider is relative to LibRaw's default gamma curve, so the default slider value still means "use the original converter tone" rather than "force linear gamma." Pillow/numpy post-processing then applies temperature, tint, highlight compression, contrast, saturation, noise smoothing, and sharpness when those controls are non-default.
+
 The preview surface is stateful. Single-preview mode owns one reusable canvas, and compare mode owns two reusable canvases. When edits, zoom, or updated renders arrive, the app swaps the image data inside the existing canvas instead of destroying and recreating scrollbars and widgets. This avoids visual flicker and preserves scroll position where practical.
 
 Preview zoom is UI-only and does not trigger a RAW re-render. The existing rendered preview is resized between 25% and 400% in 25% steps. The preview supports scrollbars, mouse-wheel scrolling, and drag-to-pan behavior.
@@ -99,6 +103,8 @@ The conversion core lives in `raw_editor/export/converter.py`.
 
 The GUI exports either the active file or all loaded files. It passes the selected ARW list to `convert_batch`, preserving normal skip reporting and applying each file's current edit settings.
 
+When `settings` is `None` or equal to neutral `EditSettings()`, conversion uses the restored original-converter render path. Non-default settings still export non-destructively through the same shared renderer used by preview, so what the user sees in the editor is the same development path used for JPG output.
+
 The GUI validates selected paths immediately before starting conversion. Missing or invalid ARW files and an unavailable export folder are blocking UI errors. The lower-level `convert_batch()` still creates the export directory for direct library use.
 
 ## Quality Policy
@@ -109,6 +115,7 @@ RAW image data cannot be fully retained in JPG because JPG is a lossy format. Th
 - Camera or auto white balance according to the file's current edit setting.
 - sRGB output color.
 - 8-bit JPEG output.
+- Neutral output preserves LibRaw's default brightness and gamma handling instead of forcing edit parameters into the RAW decode.
 - JPEG quality `100`.
 - Chroma subsampling `0` for 4:4:4 color resolution.
 - Optimized progressive JPG.
