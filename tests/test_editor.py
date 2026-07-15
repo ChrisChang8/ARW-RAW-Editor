@@ -30,6 +30,65 @@ class EditorTests(unittest.TestCase):
 
         self.assertEqual(checked, [Path("first.ARW"), Path("third.ARW")])
 
+    def test_default_settings_are_not_copyable(self) -> None:
+        app = RawEditorApp.__new__(RawEditorApp)
+        app.controls_enabled = True
+        app.histories = {Path("first.ARW"): EditHistory()}
+
+        self.assertFalse(RawEditorApp._can_copy_file_settings(app, Path("first.ARW")))
+
+    def test_non_default_settings_are_copyable(self) -> None:
+        app = RawEditorApp.__new__(RawEditorApp)
+        app.controls_enabled = True
+        app.histories = {Path("first.ARW"): EditHistory(EditSettings(exposure=0.5))}
+
+        self.assertTrue(RawEditorApp._can_copy_file_settings(app, Path("first.ARW")))
+
+    def test_paste_requires_clipboard_and_excludes_source_file(self) -> None:
+        app = RawEditorApp.__new__(RawEditorApp)
+        app.controls_enabled = True
+        app.clipboard_settings = None
+        app.clipboard_source_file = None
+
+        self.assertFalse(RawEditorApp._can_paste_file_settings(app, Path("first.ARW")))
+
+        app.clipboard_settings = EditSettings(exposure=0.5)
+        app.clipboard_source_file = Path("first.ARW")
+
+        self.assertFalse(RawEditorApp._can_paste_file_settings(app, Path("first.ARW")))
+        self.assertTrue(RawEditorApp._can_paste_file_settings(app, Path("second.ARW")))
+
+    def test_remove_checked_files_updates_list_and_active_file(self) -> None:
+        first = mock.Mock()
+        first.get.return_value = True
+        second = mock.Mock()
+        second.get.return_value = False
+        third = mock.Mock()
+        third.get.return_value = True
+        app = RawEditorApp.__new__(RawEditorApp)
+        app.selected_files = [Path("first.ARW"), Path("second.ARW"), Path("third.ARW")]
+        app.active_file = Path("first.ARW")
+        app.histories = {path: EditHistory() for path in app.selected_files}
+        app.file_export_vars = {
+            app.selected_files[0]: first,
+            app.selected_files[1]: second,
+            app.selected_files[2]: third,
+        }
+        app.clipboard_settings = EditSettings(exposure=0.5)
+        app.clipboard_source_file = Path("third.ARW")
+        app._commit_pending_history = mock.Mock()
+        app._populate_file_list = mock.Mock()
+        app._select_file = mock.Mock()
+        app._write_status = mock.Mock()
+
+        RawEditorApp._remove_checked_files(app)
+
+        self.assertEqual(app.selected_files, [Path("second.ARW")])
+        self.assertEqual(set(app.histories), {Path("second.ARW")})
+        self.assertEqual(set(app.file_export_vars), {Path("second.ARW")})
+        self.assertIsNone(app.clipboard_source_file)
+        app._select_file.assert_called_once_with(Path("second.ARW"))
+
     def test_edit_settings_defaults_are_neutral(self) -> None:
         settings = EditSettings()
 

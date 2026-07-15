@@ -38,7 +38,7 @@ The right edit panel exposes settings that are feasible with the current stack:
 
 - RAW settings mapped into `rawpy.postprocess`: exposure in stops, brightness, camera/auto white balance mode, gamma, noise reduction, and chromatic aberration red/blue scaling.
 - Pillow/numpy post-process settings: temperature, tint, highlight recovery, noise smoothing, contrast, saturation, and sharpness.
-- Utility actions: undo, redo, compare, reset current, reset all, copy settings, and paste settings to the current file.
+- Utility actions: undo, redo, compare, reset current, reset all, per-file copy settings, per-file paste settings, and remove checked files from the loaded list.
 
 White balance intentionally exposes only camera and auto modes. Temperature and tint are independent color adjustment sliders so they remain visible in both preview and export without relying on a hidden custom white-balance mode.
 
@@ -67,20 +67,23 @@ The application edits Sony `.ARW` RAW files non-destructively and exports high-q
 7. The center preview renders the selected ARW.
 8. The user adjusts settings in the right edit panel.
 9. The user can undo, redo, compare original versus edited output, or reset the current file from compact centered controls in the edit panel header.
-10. The user chooses an export folder from the `Files` panel.
-11. The user checks file-row boxes to choose export targets, then exports selected files or exports all loaded files.
-12. If a matching JPG already exists in the export folder, the ARW is skipped as already converted.
-13. The user can press Stop during export; active conversions finish cleanly and queued files are cancelled.
+10. The user can reset all loaded file edits from the `Files` panel header.
+11. The user can copy non-default edits from one file row and paste them to other file rows.
+12. The user can check file rows and remove them from the loaded list without deleting source files from disk.
+13. The user chooses an export folder from the `Files` panel.
+14. The user checks file-row boxes to choose export targets, then exports selected files or exports all loaded files.
+15. If a matching JPG already exists in the export folder, the ARW is skipped as already converted.
+16. The user can press Stop during export; active conversions finish cleanly and queued files are cancelled.
 
 ## Interface Direction
 
 The desktop UI uses one minimal dark workspace:
 
-- Left `Files` panel: ARW loading, file count, scrollable file list with per-file export checkboxes, export folder, Export Selected, Export All, Stop, progress, and status.
+- Left `Files` panel: ARW loading, file count, reset-all, remove checked files, scrollable file list with per-file export checkboxes and copy/paste edit actions, export folder, Export Selected, Export All, Stop, progress, and status.
 - Center preview: current image or side-by-side comparison, with zoom controls, scrollbars, wheel scrolling, and drag-to-pan.
 - Right edit panel: centered undo, redo, compare, and reset-current buttons in a fixed header, with edit controls in a scrollable body below.
 
-The screen avoids a crowded top toolbar. File loading is a compact `+` button in the `Files` panel header. Undo, redo, and compare are compact symbol buttons in the `Edit` panel header. Export lives in the Files panel because it acts on the loaded file set.
+The screen avoids a crowded top toolbar. File loading is a compact `+` button in the `Files` panel header, alongside Reset and Delete actions for the loaded file set. Undo, redo, and compare are compact symbol buttons in the `Edit` panel header. Export lives in the Files panel because it acts on the loaded file set.
 
 Design tokens, sizing, radii, and fonts live in `raw_editor/ui/design.py`. Reusable button and slider definitions live in `raw_editor/ui/controls.py`.
 

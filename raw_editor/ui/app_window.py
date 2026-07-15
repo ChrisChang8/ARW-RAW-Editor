@@ -42,6 +42,7 @@ class RawEditorApp(ctk.CTk):
         self.export_dir: Path | None = None
         self.histories: dict[Path, EditHistory] = {}
         self.clipboard_settings: EditSettings | None = None
+        self.clipboard_source_file: Path | None = None
         self.compare_enabled = False
         self.preview_zoom = 1.0
         self.current_preview_image: Image.Image | None = None
@@ -68,6 +69,8 @@ class RawEditorApp(ctk.CTk):
 
         self.file_rows: dict[Path, ctk.CTkFrame] = {}
         self.file_buttons: dict[Path, ctk.CTkButton] = {}
+        self.file_copy_buttons: dict[Path, ctk.CTkButton] = {}
+        self.file_paste_buttons: dict[Path, ctk.CTkButton] = {}
         self.file_export_vars: dict[Path, tk.BooleanVar] = {}
         self.slider_widgets: dict[str, ctk.CTkSlider] = {}
         self.entry_widgets: dict[str, ctk.CTkEntry] = {}
@@ -105,8 +108,38 @@ class RawEditorApp(ctk.CTk):
         self.files_title.grid(
             row=0, column=0, sticky="w"
         )
+        self.reset_all_button = ctk.CTkButton(
+            file_header,
+            text="Reset",
+            command=self._reset_all,
+            width=58,
+            height=30,
+            corner_radius=RADIUS["button"],
+            fg_color=COLORS["card"],
+            hover_color=COLORS["panel_hover"],
+            border_width=1,
+            border_color=COLORS["border"],
+            text_color=COLORS["text"],
+            font=font(12, "bold"),
+        )
+        self.reset_all_button.grid(row=0, column=1, padx=(4, 0), sticky="e")
+        self.delete_button = ctk.CTkButton(
+            file_header,
+            text="Del",
+            command=self._remove_checked_files,
+            width=42,
+            height=30,
+            corner_radius=RADIUS["button"],
+            fg_color=COLORS["card"],
+            hover_color=COLORS["panel_hover"],
+            border_width=1,
+            border_color=COLORS["border"],
+            text_color=COLORS["text"],
+            font=font(12, "bold"),
+        )
+        self.delete_button.grid(row=0, column=2, padx=(4, 0), sticky="e")
         self.source_button = icon_button(file_header, "+", self._select_source)
-        self.source_button.grid(row=0, column=1, sticky="e")
+        self.source_button.grid(row=0, column=3, padx=(4, 0), sticky="e")
         self.file_list = ctk.CTkScrollableFrame(self.file_panel, fg_color="transparent", width=260, height=360)
         self.file_list.grid(row=1, column=0, padx=8, pady=(0, 8), sticky="nsew")
         self._build_file_export_controls()
@@ -237,14 +270,6 @@ class RawEditorApp(ctk.CTk):
         for index, spec in enumerate(SLIDERS, start=2):
             self._slider_row(index, spec)
 
-        row = len(SLIDERS) + 3
-        self.reset_all_button = panel_button(self.edit_body, "Reset All", self._reset_all)
-        self.reset_all_button.grid(row=row, column=0, padx=14, pady=(18, 6), sticky="ew")
-        self.copy_button = panel_button(self.edit_body, "Copy Settings", self._copy_settings)
-        self.copy_button.grid(row=row + 1, column=0, padx=14, pady=6, sticky="ew")
-        self.paste_button = panel_button(self.edit_body, "Paste To Selected", self._paste_settings)
-        self.paste_button.grid(row=row + 2, column=0, padx=14, pady=(6, 18), sticky="ew")
-
     def _option_row(self, row: int, label: str, values: list[str], command: object) -> ctk.CTkOptionMenu:
         container = ctk.CTkFrame(self.edit_body, fg_color="transparent")
         container.grid(row=row, column=0, padx=14, pady=6, sticky="ew")
@@ -352,6 +377,8 @@ class RawEditorApp(ctk.CTk):
             child.destroy()
         self.file_rows.clear()
         self.file_buttons.clear()
+        self.file_copy_buttons.clear()
+        self.file_paste_buttons.clear()
         self.files_title.configure(text=f"Files ({len(self.selected_files)})")
 
         for index, path in enumerate(self.selected_files):
@@ -386,10 +413,17 @@ class RawEditorApp(ctk.CTk):
                 text_color=COLORS["text"],
                 font=font(12),
             )
-            button.grid(row=0, column=1, padx=(0, 6), pady=2, sticky="ew")
+            button.grid(row=0, column=1, padx=(0, 2), pady=2, sticky="ew")
+            copy_button = icon_button(row, "⧉", lambda item=path: self._copy_file_settings(item))
+            copy_button.grid(row=0, column=2, padx=(0, 2), pady=2)
+            paste_button = icon_button(row, "⎘", lambda item=path: self._paste_file_settings(item))
+            paste_button.grid(row=0, column=3, padx=(0, 6), pady=2)
             self.file_rows[path] = row
             self.file_buttons[path] = button
+            self.file_copy_buttons[path] = copy_button
+            self.file_paste_buttons[path] = paste_button
         self.file_list.grid_columnconfigure(0, weight=1)
+        self._refresh_actions()
 
     def _select_file(self, path: Path) -> None:
         self._commit_pending_history()
@@ -417,6 +451,25 @@ class RawEditorApp(ctk.CTk):
     def _get_settings(self) -> EditSettings:
         history = self._get_history()
         return history.current if history else EditSettings()
+
+    def _get_file_settings(self, path: Path) -> EditSettings:
+        history = self.histories.get(path)
+        return history.current if history else EditSettings()
+
+    @staticmethod
+    def _settings_are_default(settings: EditSettings | None) -> bool:
+        return settings is None or settings == EditSettings()
+
+    def _can_copy_file_settings(self, path: Path) -> bool:
+        return self.controls_enabled and not self._settings_are_default(self._get_file_settings(path))
+
+    def _can_paste_file_settings(self, path: Path) -> bool:
+        return (
+            self.controls_enabled
+            and self.clipboard_settings is not None
+            and not self._settings_are_default(self.clipboard_settings)
+            and path != self.clipboard_source_file
+        )
 
     def _slider_changed(self, key: str, value: float) -> None:
         if self.syncing_controls:
@@ -537,22 +590,60 @@ class RawEditorApp(ctk.CTk):
         self._schedule_preview(immediate=True)
         self._refresh_actions()
 
-    def _copy_settings(self) -> None:
-        self.clipboard_settings = self._get_settings()
-        self._write_status("Copied settings from current file.")
+    def _copy_file_settings(self, path: Path) -> None:
+        self._commit_pending_history()
+        settings = self._get_file_settings(path)
+        if self._settings_are_default(settings):
+            return
+        self.clipboard_settings = settings
+        self.clipboard_source_file = path
+        self._write_status(f"Copied edits from {path.name}.")
         self._refresh_actions()
 
-    def _paste_settings(self) -> None:
-        if self.clipboard_settings is None or self.active_file is None:
+    def _paste_file_settings(self, path: Path) -> None:
+        if not self._can_paste_file_settings(path):
             return
         self._commit_pending_history()
-        history = self._get_history()
+        history = self._get_history(path)
         if history is not None:
             history.commit(self.clipboard_settings)
-        self._sync_controls_from_settings()
-        self._schedule_preview(immediate=True)
-        self._write_status("Pasted settings to current file.")
+        if path == self.active_file:
+            self._sync_controls_from_settings()
+            self._schedule_preview(immediate=True)
+        self._write_status(f"Pasted edits to {path.name}.")
         self._refresh_actions()
+
+    def _remove_checked_files(self) -> None:
+        files_to_remove = self._get_checked_files()
+        if not files_to_remove:
+            return
+
+        self._commit_pending_history()
+        remove_set = set(files_to_remove)
+        previous_active = self.active_file
+        self.selected_files = [path for path in self.selected_files if path not in remove_set]
+        for path in files_to_remove:
+            self.histories.pop(path, None)
+            self.file_export_vars.pop(path, None)
+        if self.clipboard_source_file in remove_set:
+            self.clipboard_source_file = None
+        if self._settings_are_default(self.clipboard_settings):
+            self.clipboard_settings = None
+            self.clipboard_source_file = None
+
+        if not self.selected_files:
+            self.active_file = None
+            self._populate_file_list()
+            self.preview_title.configure(text="No ARW selected")
+            self._write_status(f"Removed {len(files_to_remove)} file{'s' if len(files_to_remove) != 1 else ''} from list.")
+            self._set_empty_state()
+            return
+
+        next_file = previous_active if previous_active in self.selected_files else self.selected_files[0]
+        self.active_file = next_file
+        self._populate_file_list()
+        self._select_file(next_file)
+        self._write_status(f"Removed {len(files_to_remove)} file{'s' if len(files_to_remove) != 1 else ''} from list.")
 
     def _sync_controls_from_settings(self) -> None:
         settings = self._get_settings()
@@ -913,9 +1004,10 @@ class RawEditorApp(ctk.CTk):
             self.export_all_button,
             self.reset_button,
             self.reset_all_button,
-            self.copy_button,
-            self.paste_button,
+            self.delete_button,
         ):
+            button.configure(state=state)
+        for button in (*self.file_copy_buttons.values(), *self.file_paste_buttons.values()):
             button.configure(state=state)
         self.wb_menu.configure(state=state)
         self.nr_menu.configure(state=state)
@@ -973,12 +1065,23 @@ class RawEditorApp(ctk.CTk):
             self.export_all_button,
             "normal" if self.selected_files and has_export and self.controls_enabled else "disabled",
         )
-        self._set_widget_state("stop", self.stop_button, "disabled" if self.controls_enabled else "normal")
         self._set_widget_state(
-            "paste",
-            self.paste_button,
-            "normal" if self.clipboard_settings is not None and has_file and self.controls_enabled else "disabled",
+            "reset_all",
+            self.reset_all_button,
+            "normal" if self.selected_files and self.controls_enabled else "disabled",
         )
+        self._set_widget_state(
+            "delete",
+            self.delete_button,
+            "normal" if has_checked_files and self.controls_enabled else "disabled",
+        )
+        self._set_widget_state("stop", self.stop_button, "disabled" if self.controls_enabled else "normal")
+        for path, button in self.file_copy_buttons.items():
+            state = "normal" if self._can_copy_file_settings(path) else "disabled"
+            self._set_widget_state(f"copy:{path}", button, state)
+        for path, button in self.file_paste_buttons.items():
+            state = "normal" if self._can_paste_file_settings(path) else "disabled"
+            self._set_widget_state(f"paste:{path}", button, state)
 
     def _set_widget_state(self, key: str, widget: object, state: str) -> None:
         if self.widget_states.get(key) == state:
