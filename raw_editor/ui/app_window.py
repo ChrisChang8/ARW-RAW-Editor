@@ -5,6 +5,7 @@ from queue import Empty, Queue
 from threading import Event, Thread
 import tkinter as tk
 from tkinter import filedialog, messagebox
+from typing import Any
 
 import customtkinter as ctk
 from PIL import Image, ImageTk
@@ -45,6 +46,9 @@ class RawEditorApp(ctk.CTk):
         self.preview_zoom = 1.0
         self.current_preview_image: Image.Image | None = None
         self.current_compare_original: Image.Image | None = None
+        self.current_preview_path: Path | None = None
+        self.preview_mode: str | None = None
+        self.preview_views: list[dict[str, Any]] = []
 
         self.preview_queue: Queue[tuple[int, Path, Image.Image, Image.Image | None, str | None]] = Queue()
         self.export_queue: Queue[ConversionResult | tuple[str, object]] = Queue()
@@ -68,6 +72,8 @@ class RawEditorApp(ctk.CTk):
         self.slider_widgets: dict[str, ctk.CTkSlider] = {}
         self.entry_widgets: dict[str, ctk.CTkEntry] = {}
         self.entry_vars: dict[str, tk.StringVar] = {}
+        self.widget_states: dict[str, str] = {}
+        self.zoom_label_text = ""
 
         self._build_ui()
         self._set_empty_state()
@@ -193,14 +199,16 @@ class RawEditorApp(ctk.CTk):
         edit_header = ctk.CTkFrame(self.edit_panel, fg_color="transparent")
         edit_header.grid(row=0, column=0, padx=14, pady=(14, 8), sticky="ew")
         edit_header.grid_columnconfigure(0, weight=1)
-        self.undo_button = icon_button(edit_header, "↶", self._undo)
-        self.undo_button.grid(row=0, column=1, padx=(4, 0), sticky="e")
-        self.redo_button = icon_button(edit_header, "↷", self._redo)
-        self.redo_button.grid(row=0, column=2, padx=(4, 0), sticky="e")
-        self.compare_button = icon_button(edit_header, "A/B", self._toggle_compare)
-        self.compare_button.grid(row=0, column=3, padx=(4, 0), sticky="e")
+        edit_actions = ctk.CTkFrame(edit_header, fg_color="transparent")
+        edit_actions.grid(row=0, column=0)
+        self.undo_button = icon_button(edit_actions, "↶", self._undo)
+        self.undo_button.grid(row=0, column=0, padx=(0, 4))
+        self.redo_button = icon_button(edit_actions, "↷", self._redo)
+        self.redo_button.grid(row=0, column=1, padx=4)
+        self.compare_button = icon_button(edit_actions, "A/B", self._toggle_compare)
+        self.compare_button.grid(row=0, column=2, padx=4)
         self.reset_button = ctk.CTkButton(
-            edit_header,
+            edit_actions,
             text="Reset",
             command=self._reset_current,
             width=62,
@@ -213,7 +221,7 @@ class RawEditorApp(ctk.CTk):
             text_color=COLORS["text"],
             font=font(12, "bold"),
         )
-        self.reset_button.grid(row=0, column=4, padx=(4, 0), sticky="e")
+        self.reset_button.grid(row=0, column=3, padx=(4, 0))
 
         self.edit_body = ctk.CTkScrollableFrame(
             self.edit_panel,
@@ -583,7 +591,8 @@ class RawEditorApp(ctk.CTk):
         preview_size = (PREVIEW_SIZE[0] // 2 - 40, PREVIEW_SIZE[1]) if compare_enabled else PREVIEW_SIZE
         self.preview_generation += 1
         generation = self.preview_generation
-        self._show_preview_message("Rendering preview...")
+        if self.current_preview_path != path:
+            self._show_preview_message("Rendering preview...")
 
         def worker() -> None:
             try:
@@ -605,9 +614,9 @@ class RawEditorApp(ctk.CTk):
                     if error:
                         self._show_preview_message(f"Preview failed: {error}")
                     elif self.compare_enabled and original is not None:
-                        self._show_compare(original, edited)
+                        self._show_compare(original, edited, path)
                     else:
-                        self._show_single_preview(edited)
+                        self._show_single_preview(edited, path)
         except Empty:
             pass
 
@@ -629,11 +638,14 @@ class RawEditorApp(ctk.CTk):
         for child in self.preview_area.winfo_children():
             child.destroy()
         self.preview_image_refs.clear()
+        self.preview_views.clear()
+        self.preview_mode = None
 
     def _show_preview_message(self, message: str) -> None:
         self._clear_preview_area()
         self.current_preview_image = None
         self.current_compare_original = None
+        self.current_preview_path = None
         self.preview_area.grid_columnconfigure(0, weight=1, uniform="")
         self.preview_area.grid_columnconfigure(1, weight=0, uniform="")
         ctk.CTkLabel(self.preview_area, text=message, font=font(15), text_color=COLORS["muted"]).grid(
@@ -641,19 +653,32 @@ class RawEditorApp(ctk.CTk):
         )
         self._refresh_actions()
 
-    def _show_single_preview(self, image: Image.Image) -> None:
-        self._clear_preview_area()
+    def _show_single_preview(self, image: Image.Image, path: Path | None = None) -> None:
         self.current_preview_image = image
         self.current_compare_original = None
-        self.preview_area.grid_columnconfigure(0, weight=1, uniform="")
-        self.preview_area.grid_columnconfigure(1, weight=0, uniform="")
-        self._build_zoomable_image_view(self.preview_area, image, row=0, column=0)
+        self.current_preview_path = path or self.active_file
+        if self.preview_mode == "single" and len(self.preview_views) == 1:
+            self._update_zoomable_image_view(self.preview_views[0], image)
+        else:
+            self._clear_preview_area()
+            self.preview_mode = "single"
+            self.preview_area.grid_columnconfigure(0, weight=1, uniform="")
+            self.preview_area.grid_columnconfigure(1, weight=0, uniform="")
+            self.preview_views.append(self._build_zoomable_image_view(self.preview_area, image, row=0, column=0))
         self._refresh_actions()
 
-    def _show_compare(self, original: Image.Image, edited: Image.Image) -> None:
-        self._clear_preview_area()
+    def _show_compare(self, original: Image.Image, edited: Image.Image, path: Path | None = None) -> None:
         self.current_preview_image = edited
         self.current_compare_original = original
+        self.current_preview_path = path or self.active_file
+        if self.preview_mode == "compare" and len(self.preview_views) == 2:
+            self._update_zoomable_image_view(self.preview_views[0], original)
+            self._update_zoomable_image_view(self.preview_views[1], edited)
+            self._refresh_actions()
+            return
+
+        self._clear_preview_area()
+        self.preview_mode = "compare"
         self.preview_area.grid_columnconfigure(0, weight=1, uniform="compare")
         self.preview_area.grid_columnconfigure(1, weight=1, uniform="compare")
         left = ctk.CTkFrame(self.preview_area, fg_color="transparent")
@@ -670,8 +695,8 @@ class RawEditorApp(ctk.CTk):
         ctk.CTkLabel(right, text="Edited", font=font(13, "bold"), text_color=COLORS["muted"]).grid(
             row=0, column=0, sticky="w"
         )
-        self._build_zoomable_image_view(left, original, row=1, column=0)
-        self._build_zoomable_image_view(right, edited, row=1, column=0)
+        self.preview_views.append(self._build_zoomable_image_view(left, original, row=1, column=0))
+        self.preview_views.append(self._build_zoomable_image_view(right, edited, row=1, column=0))
         self._refresh_actions()
 
     def _build_zoomable_image_view(
@@ -680,7 +705,7 @@ class RawEditorApp(ctk.CTk):
         image: Image.Image,
         row: int,
         column: int,
-    ) -> None:
+    ) -> dict[str, Any]:
         viewer = ctk.CTkFrame(parent, fg_color=COLORS["log_bg"], corner_radius=0)
         viewer.grid(row=row, column=column, sticky="nsew")
         viewer.grid_rowconfigure(0, weight=1)
@@ -706,18 +731,39 @@ class RawEditorApp(ctk.CTk):
         horizontal_scroll.grid(row=1, column=0, sticky="ew")
 
         image_item = canvas.create_image(0, 0, anchor="nw", image=photo)
+        view = {
+            "canvas": canvas,
+            "image_item": image_item,
+            "photo": photo,
+            "size": scaled.size,
+        }
         self._configure_canvas_image(canvas, image_item, scaled.size)
         canvas.bind(
             "<Configure>",
-            lambda _event, item=image_item, size=scaled.size, target=canvas: self._configure_canvas_image(
+            lambda _event, target=canvas, item=image_item, data=view: self._configure_canvas_image(
                 target,
                 item,
-                size,
+                data["size"],
             ),
         )
         canvas.bind("<ButtonPress-1>", lambda event, target=canvas: target.scan_mark(event.x, event.y))
         canvas.bind("<B1-Motion>", lambda event, target=canvas: target.scan_dragto(event.x, event.y, gain=1))
         canvas.bind("<MouseWheel>", lambda event, target=canvas: self._scroll_preview_canvas(event, target))
+        return view
+
+    def _update_zoomable_image_view(self, view: dict[str, Any], image: Image.Image) -> None:
+        canvas = view["canvas"]
+        image_item = view["image_item"]
+        old_xview = canvas.xview()
+        old_yview = canvas.yview()
+        scaled = self._scale_preview_image(image)
+        photo = ImageTk.PhotoImage(scaled)
+        view["photo"] = photo
+        view["size"] = scaled.size
+        canvas.itemconfigure(image_item, image=photo)
+        self._configure_canvas_image(canvas, image_item, scaled.size)
+        canvas.xview_moveto(old_xview[0])
+        canvas.yview_moveto(old_yview[0])
 
     def _scale_preview_image(self, image: Image.Image) -> Image.Image:
         width = max(1, int(image.width * self.preview_zoom))
@@ -778,7 +824,10 @@ class RawEditorApp(ctk.CTk):
         return min(ZOOM_MAX, max(ZOOM_MIN, round(value / ZOOM_STEP) * ZOOM_STEP))
 
     def _update_zoom_label(self) -> None:
-        self.zoom_label.configure(text=f"{int(self.preview_zoom * 100)}%")
+        text = f"{int(self.preview_zoom * 100)}%"
+        if text != self.zoom_label_text:
+            self.zoom_label_text = text
+            self.zoom_label.configure(text=text)
 
     def _set_empty_state(self) -> None:
         self._show_preview_message("Choose ARW files to begin.")
@@ -883,29 +932,59 @@ class RawEditorApp(ctk.CTk):
         has_preview = self.current_preview_image is not None
         has_export = self.export_dir is not None
         has_checked_files = bool(self._get_checked_files())
-        self.undo_button.configure(state="normal" if history and history.can_undo and self.controls_enabled else "disabled")
-        self.redo_button.configure(state="normal" if history and history.can_redo and self.controls_enabled else "disabled")
-        self.compare_button.configure(state="normal" if has_file and self.controls_enabled else "disabled")
-        self.zoom_out_button.configure(
-            state="normal" if has_preview and self.preview_zoom > ZOOM_MIN else "disabled"
+        self._set_widget_state(
+            "undo",
+            self.undo_button,
+            "normal" if history and history.can_undo and self.controls_enabled else "disabled",
         )
-        self.zoom_in_button.configure(
-            state="normal" if has_preview and self.preview_zoom < ZOOM_MAX else "disabled"
+        self._set_widget_state(
+            "redo",
+            self.redo_button,
+            "normal" if history and history.can_redo and self.controls_enabled else "disabled",
         )
-        self.zoom_reset_button.configure(
-            state="normal" if has_preview and self.preview_zoom != 1.0 else "disabled"
+        self._set_widget_state(
+            "compare",
+            self.compare_button,
+            "normal" if has_file and self.controls_enabled else "disabled",
+        )
+        self._set_widget_state(
+            "zoom_out",
+            self.zoom_out_button,
+            "normal" if has_preview and self.preview_zoom > ZOOM_MIN else "disabled",
+        )
+        self._set_widget_state(
+            "zoom_in",
+            self.zoom_in_button,
+            "normal" if has_preview and self.preview_zoom < ZOOM_MAX else "disabled",
+        )
+        self._set_widget_state(
+            "zoom_reset",
+            self.zoom_reset_button,
+            "normal" if has_preview and self.preview_zoom != 1.0 else "disabled",
         )
         self._update_zoom_label()
-        self.export_selected_button.configure(
-            state="normal" if has_checked_files and has_export and self.controls_enabled else "disabled"
+        self._set_widget_state(
+            "export_selected",
+            self.export_selected_button,
+            "normal" if has_checked_files and has_export and self.controls_enabled else "disabled",
         )
-        self.export_all_button.configure(
-            state="normal" if self.selected_files and has_export and self.controls_enabled else "disabled"
+        self._set_widget_state(
+            "export_all",
+            self.export_all_button,
+            "normal" if self.selected_files and has_export and self.controls_enabled else "disabled",
         )
-        self.stop_button.configure(state="disabled" if self.controls_enabled else "normal")
-        self.paste_button.configure(
-            state="normal" if self.clipboard_settings is not None and has_file and self.controls_enabled else "disabled"
+        self._set_widget_state("stop", self.stop_button, "disabled" if self.controls_enabled else "normal")
+        self._set_widget_state(
+            "paste",
+            self.paste_button,
+            "normal" if self.clipboard_settings is not None and has_file and self.controls_enabled else "disabled",
         )
+
+    def _set_widget_state(self, key: str, widget: object, state: str) -> None:
+        if self.widget_states.get(key) == state:
+            return
+        self.widget_states[key] = state
+        widget.configure(state=state)
 
     def _write_status(self, message: str) -> None:
         self.status_label.configure(text=message)
