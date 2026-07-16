@@ -1,7 +1,7 @@
 # ARW RAW Editor System Design
 
 ## Current Source Of Truth
-
+Last Updated: 7/15/2026
 The application is now a minimal Lightroom-like RAW editor and exporter. It remains a local Windows desktop app built with Python, `customtkinter`, `rawpy`, Pillow, and PyInstaller, but the primary workflow is no longer a three-step converter screen. The supported workflow is:
 
 1. Load ARW files from a folder or file picker.
