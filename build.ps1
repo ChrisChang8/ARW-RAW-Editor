@@ -7,7 +7,7 @@ if (-not (Test-Path $python)) {
 
 & $python -m pip install -r requirements.txt
 & $python -m PyInstaller `
-    --name "ARW to JPG Converter" `
+    --name "ARW RAW Editor" `
     --windowed `
     --onedir `
     --noconfirm `
@@ -16,4 +16,4 @@ if (-not (Test-Path $python)) {
     --collect-binaries rawpy `
     main.py
 
-Write-Host "Build complete. Open dist\ARW to JPG Converter\ARW to JPG Converter.exe"
+Write-Host "Build complete. Open dist\ARW RAW Editor\ARW RAW Editor.exe"

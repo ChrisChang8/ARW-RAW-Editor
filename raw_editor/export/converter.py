@@ -8,6 +8,9 @@ from threading import Event
 from typing import TYPE_CHECKING, Callable, Literal
 from uuid import uuid4
 
+from raw_editor.domain import EditSettings
+from raw_editor.imaging import render_full_image
+
 if TYPE_CHECKING:
     from PIL import Image
 
@@ -72,7 +75,12 @@ def select_recent_unconverted_arws(inputs: list[Path], export_dir: Path, limit: 
     return sorted(candidates, key=lambda item: (-item.stat().st_mtime, str(item).lower()))[:limit]
 
 
-def convert_arw_to_jpg(input_path: Path, output_path: Path, quality: int = 100) -> Path:
+def convert_arw_to_jpg(
+    input_path: Path,
+    output_path: Path,
+    quality: int = 100,
+    settings: EditSettings | None = None,
+) -> Path:
     input_path = Path(input_path)
     output_path = Path(output_path)
 
@@ -82,22 +90,8 @@ def convert_arw_to_jpg(input_path: Path, output_path: Path, quality: int = 100) 
     if not input_path.is_file():
         raise FileNotFoundError(input_path)
 
-    import rawpy
-    from PIL import Image
-
     output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with rawpy.imread(str(input_path)) as raw:
-        rgb = raw.postprocess(
-            use_camera_wb=True,
-            use_auto_wb=False,
-            half_size=False,
-            no_auto_bright=False,
-            output_color=rawpy.ColorSpace.sRGB,  # pyright: ignore[reportPrivateImportUsage]
-            output_bps=8,
-        )
-
-    image = Image.fromarray(rgb)
+    image = render_full_image(input_path, settings or EditSettings())
     _save_jpeg_with_fallback(image, output_path, quality=quality)
 
     return output_path
@@ -111,6 +105,7 @@ def convert_batch(
     max_workers: int | None = None,
     cancel_event: Event | None = None,
     skip_existing: bool = True,
+    settings_by_path: dict[Path, EditSettings] | None = None,
 ) -> BatchResult:
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -125,7 +120,10 @@ def convert_batch(
             return ConversionResult(input_path=input_path, output_path=output_path, status="cancelled")
 
         try:
-            created_path = convert_arw_to_jpg(input_path, output_path, quality=quality)
+            settings = None
+            if settings_by_path is not None:
+                settings = settings_by_path.get(input_path) or settings_by_path.get(Path(input_path))
+            created_path = convert_arw_to_jpg(input_path, output_path, quality=quality, settings=settings)
             return ConversionResult(input_path=input_path, output_path=created_path, status="converted")
         except Exception as exc:  # noqa: BLE001 - batch conversion should continue per file.
             return ConversionResult(
