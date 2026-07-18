@@ -1,4 +1,6 @@
 from pathlib import Path
+from queue import PriorityQueue
+from threading import Lock
 from types import SimpleNamespace
 from unittest import mock
 import unittest
@@ -7,6 +9,12 @@ from PIL import Image
 
 from raw_editor.domain import EditHistory, EditSettings
 from raw_editor.imaging import apply_postprocess_edits, build_rawpy_postprocess_params
+from raw_editor.imaging.preview_cache import (
+    PreviewCacheKey,
+    PreviewMemoryCache,
+    PreviewRenderService,
+    preview_warm_window,
+)
 from raw_editor.ui.app_window import RawEditorApp
 
 
@@ -29,6 +37,46 @@ class EditorTests(unittest.TestCase):
         checked = RawEditorApp._get_checked_files(app)
 
         self.assertEqual(checked, [Path("first.ARW"), Path("third.ARW")])
+
+    def test_arrow_hotkeys_move_active_file_within_bounds(self) -> None:
+        app = RawEditorApp.__new__(RawEditorApp)
+        app.selected_files = [Path("first.ARW"), Path("second.ARW"), Path("third.ARW")]
+        app.active_file = Path("second.ARW")
+        app._event_targets_text_entry = mock.Mock(return_value=False)
+        app._select_file = mock.Mock()
+
+        self.assertEqual(RawEditorApp._move_active_file(app, 1), "break")
+        app._select_file.assert_called_once_with(Path("third.ARW"))
+
+        app._select_file.reset_mock()
+        app.active_file = Path("third.ARW")
+        self.assertEqual(RawEditorApp._move_active_file(app, 1), "break")
+        app._select_file.assert_not_called()
+
+    def test_select_hotkey_checks_active_file_for_export(self) -> None:
+        export_var = mock.Mock()
+        export_var.get.return_value = False
+        app = RawEditorApp.__new__(RawEditorApp)
+        app.active_file = Path("first.ARW")
+        app.file_export_vars = {app.active_file: export_var}
+        app._event_targets_text_entry = mock.Mock(return_value=False)
+        app._write_status = mock.Mock()
+        app._refresh_actions = mock.Mock()
+
+        self.assertEqual(RawEditorApp._select_active_file_for_export(app), "break")
+
+        export_var.set.assert_called_once_with(True)
+        app._refresh_actions.assert_called_once()
+
+    def test_hotkeys_ignore_text_entries(self) -> None:
+        app = RawEditorApp.__new__(RawEditorApp)
+        app.selected_files = [Path("first.ARW")]
+        app.active_file = Path("first.ARW")
+        app._event_targets_text_entry = mock.Mock(return_value=True)
+        app._select_file = mock.Mock()
+
+        self.assertIsNone(RawEditorApp._move_active_file(app, 1, mock.Mock()))
+        app._select_file.assert_not_called()
 
     def test_default_settings_are_not_copyable(self) -> None:
         app = RawEditorApp.__new__(RawEditorApp)
@@ -254,6 +302,57 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(RawEditorApp._clamp_preview_zoom(4.8), 4.0)
         self.assertEqual(RawEditorApp._clamp_preview_zoom(1.12), 1.0)
         self.assertEqual(RawEditorApp._clamp_preview_zoom(1.13), 1.25)
+
+    def test_preview_cache_key_includes_settings_and_size(self) -> None:
+        cache = PreviewMemoryCache(max_items=4)
+        path = Path("first.ARW")
+        image = Image.new("RGB", (2, 2), "red")
+        base_key = PreviewCacheKey(path, EditSettings(), (1100, 760), "edited")
+
+        cache.put(base_key, image)
+
+        self.assertIsNotNone(cache.get(base_key))
+        self.assertIsNone(cache.get(PreviewCacheKey(path, EditSettings(exposure=0.5), (1100, 760), "edited")))
+        self.assertIsNone(cache.get(PreviewCacheKey(path, EditSettings(), (510, 760), "edited")))
+
+    def test_preview_cache_evicts_least_recently_used_item(self) -> None:
+        cache = PreviewMemoryCache(max_items=2)
+        first = PreviewCacheKey(Path("first.ARW"), EditSettings(), (10, 10), "edited")
+        second = PreviewCacheKey(Path("second.ARW"), EditSettings(), (10, 10), "edited")
+        third = PreviewCacheKey(Path("third.ARW"), EditSettings(), (10, 10), "edited")
+
+        cache.put(first, Image.new("RGB", (1, 1), "red"))
+        cache.put(second, Image.new("RGB", (1, 1), "green"))
+        self.assertIsNotNone(cache.get(first))
+        cache.put(third, Image.new("RGB", (1, 1), "blue"))
+
+        self.assertIsNotNone(cache.get(first))
+        self.assertIsNone(cache.get(second))
+        self.assertIsNotNone(cache.get(third))
+
+    def test_preview_scheduler_promotes_pending_active_request(self) -> None:
+        service = PreviewRenderService.__new__(PreviewRenderService)
+        service.cache = PreviewMemoryCache(max_items=2)
+        service._lock = Lock()
+        service._pending_priorities = {}
+        service._sequence = 0
+        service._jobs = PriorityQueue()
+        key = PreviewCacheKey(Path("first.ARW"), EditSettings(), (10, 10), "edited")
+
+        PreviewRenderService.submit(service, key, 1, priority=50)
+        PreviewRenderService.submit(service, key, 2, priority=80)
+        PreviewRenderService.submit(service, key, 3, priority=0)
+
+        self.assertEqual(service._jobs.qsize(), 2)
+        self.assertEqual(service._pending_priorities[key], 0)
+        self.assertEqual(service._jobs.get().priority, 0)
+
+    def test_preview_warm_window_uses_nearby_files_only(self) -> None:
+        files = [Path(f"{index}.ARW") for index in range(6)]
+
+        self.assertEqual(preview_warm_window(files, files[0]), [files[1], files[2], files[3]])
+        self.assertEqual(preview_warm_window(files, files[3]), [files[2], files[4], files[5]])
+        self.assertEqual(preview_warm_window(files, files[5]), [files[4]])
 
 
 if __name__ == "__main__":

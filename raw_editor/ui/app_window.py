@@ -13,12 +13,23 @@ from PIL import Image, ImageTk
 from raw_editor.domain import EditHistory, EditSettings
 from raw_editor.export import BatchResult, ConversionResult, convert_batch, discover_arw_files
 from raw_editor.imaging import render_preview
+from raw_editor.imaging.preview_cache import (
+    PreviewCacheKey,
+    PreviewKind,
+    PreviewRenderResult,
+    PreviewRenderService,
+    preview_warm_window,
+)
 from raw_editor.ui.controls import SLIDERS, SliderSpec, format_value, icon_button, panel_button
 from raw_editor.ui.design import COLORS, RADIUS, font
 
 
 PREVIEW_SIZE = (1100, 760)
 PREVIEW_DEBOUNCE_MS = 250
+PREVIEW_CACHE_ITEMS = 48
+PREVIEW_WORKERS = 2
+FILE_ROW_INITIAL_BATCH = 50
+FILE_ROW_BATCH = 50
 HISTORY_DEBOUNCE_MS = 550
 ZOOM_MIN = 0.25
 ZOOM_MAX = 4.0
@@ -52,11 +63,19 @@ class RawEditorApp(ctk.CTk):
         self.preview_mode: str | None = None
         self.preview_views: list[dict[str, Any]] = []
 
-        self.preview_queue: Queue[tuple[int, Path, Image.Image, Image.Image | None, str | None]] = Queue()
+        self.preview_queue: Queue[PreviewRenderResult] = Queue()
+        self.preview_service = PreviewRenderService(
+            self.preview_queue,
+            render_preview,
+            max_workers=PREVIEW_WORKERS,
+            cache_items=PREVIEW_CACHE_ITEMS,
+        )
         self.export_queue: Queue[ConversionResult | tuple[str, object]] = Queue()
         self.cancel_event = Event()
         self.preview_generation = 0
         self.preview_after_id: str | None = None
+        self.file_list_after_id: str | None = None
+        self.file_list_build_generation = 0
         self.history_after_id: str | None = None
         self.pending_history_base: EditSettings | None = None
         self.preview_photo: ImageTk.PhotoImage | None = None
@@ -80,8 +99,10 @@ class RawEditorApp(ctk.CTk):
         self.zoom_label_text = ""
 
         self._build_ui()
+        self._bind_hotkeys()
         self._set_empty_state()
         self.after(100, self._process_queues)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self) -> None:
         self.grid_rowconfigure(1, weight=1)
@@ -90,6 +111,12 @@ class RawEditorApp(ctk.CTk):
         title = ctk.CTkLabel(self, text="ARW RAW Editor", font=font(24, "bold"), text_color=COLORS["text"])
         title.grid(row=0, column=0, padx=18, pady=(14, 8), sticky="w")
         self._build_workspace(self)
+
+    def _bind_hotkeys(self) -> None:
+        self.bind_all("<Up>", lambda event: self._move_active_file(-1, event))
+        self.bind_all("<Down>", lambda event: self._move_active_file(1, event))
+        self.bind_all("s", self._select_active_file_for_export)
+        self.bind_all("S", self._select_active_file_for_export)
 
     def _build_workspace(self, parent: ctk.CTkFrame) -> None:
         workspace = ctk.CTkFrame(parent, fg_color=COLORS["bg"], corner_radius=0)
@@ -361,9 +388,10 @@ class RawEditorApp(ctk.CTk):
         self.histories = {path: self.histories.get(path, EditHistory()) for path in files}
         self.file_export_vars = {path: self.file_export_vars.get(path, tk.BooleanVar(value=False)) for path in files}
         self.active_file = files[0]
+        self.preview_service.cache.clear()
+        self._write_status(f"{len(files)} ARW file{'s' if len(files) != 1 else ''} loaded. Building list...")
         self._populate_file_list()
         self._select_file(files[0])
-        self._write_status(f"{len(files)} ARW file{'s' if len(files) != 1 else ''} loaded.")
 
     def _select_export_folder(self) -> None:
         folder = filedialog.askdirectory(title="Select export folder")
@@ -374,6 +402,11 @@ class RawEditorApp(ctk.CTk):
             self._refresh_actions()
 
     def _populate_file_list(self) -> None:
+        if self.file_list_after_id is not None:
+            self.after_cancel(self.file_list_after_id)
+            self.file_list_after_id = None
+        self.file_list_build_generation += 1
+        generation = self.file_list_build_generation
         for child in self.file_list.winfo_children():
             child.destroy()
         self.file_rows.clear()
@@ -381,50 +414,99 @@ class RawEditorApp(ctk.CTk):
         self.file_copy_buttons.clear()
         self.file_paste_buttons.clear()
         self.files_title.configure(text=f"Files ({len(self.selected_files)})")
-
-        for index, path in enumerate(self.selected_files):
-            row = ctk.CTkFrame(self.file_list, fg_color=COLORS["card"], corner_radius=8)
-            row.grid(row=index, column=0, pady=3, sticky="ew")
-            row.grid_columnconfigure(1, weight=1)
-            var = self.file_export_vars.setdefault(path, tk.BooleanVar(value=False))
-            checkbox = ctk.CTkCheckBox(
-                row,
-                text="",
-                variable=var,
-                command=self._refresh_actions,
-                width=22,
-                checkbox_width=16,
-                checkbox_height=16,
-                border_color=COLORS["muted"],
-                fg_color=COLORS["file_selected"],
-                hover_color=COLORS["file_selected_hover"],
-                checkmark_color=COLORS["file_selected_text"],
-                text_color=COLORS["text"],
-            )
-            checkbox.grid(row=0, column=0, padx=(8, 2), pady=4, sticky="w")
-            button = ctk.CTkButton(
-                row,
-                text=path.name,
-                command=lambda item=path: self._select_file(item),
-                height=34,
-                anchor="w",
-                corner_radius=6,
-                fg_color="transparent",
-                hover_color=COLORS["panel_hover"],
-                text_color=COLORS["text"],
-                font=font(12),
-            )
-            button.grid(row=0, column=1, padx=(0, 2), pady=2, sticky="ew")
-            copy_button = icon_button(row, "⧉", lambda item=path: self._copy_file_settings(item))
-            copy_button.grid(row=0, column=2, padx=(0, 2), pady=2)
-            paste_button = icon_button(row, "⎘", lambda item=path: self._paste_file_settings(item))
-            paste_button.grid(row=0, column=3, padx=(0, 6), pady=2)
-            self.file_rows[path] = row
-            self.file_buttons[path] = button
-            self.file_copy_buttons[path] = copy_button
-            self.file_paste_buttons[path] = paste_button
         self.file_list.grid_columnconfigure(0, weight=1)
+        self._populate_file_list_batch(0, FILE_ROW_INITIAL_BATCH, generation)
         self._refresh_actions()
+
+    def _populate_file_list_batch(self, start: int, batch_size: int, generation: int) -> None:
+        if generation != self.file_list_build_generation:
+            return
+
+        stop = min(len(self.selected_files), start + batch_size)
+        for index in range(start, stop):
+            self._create_file_row(index, self.selected_files[index])
+
+        self._refresh_file_selection()
+        self._refresh_actions()
+        if stop >= len(self.selected_files):
+            self.file_list_after_id = None
+            if self.selected_files:
+                self._write_status(f"{len(self.selected_files)} ARW file{'s' if len(self.selected_files) != 1 else ''} loaded.")
+            return
+
+        self._write_status(f"Loaded {len(self.selected_files)} files. Building list... {stop}/{len(self.selected_files)}")
+        self.file_list_after_id = self.after(
+            1,
+            lambda next_start=stop: self._populate_file_list_batch(next_start, FILE_ROW_BATCH, generation),
+        )
+
+    def _create_file_row(self, index: int, path: Path) -> None:
+        row = ctk.CTkFrame(self.file_list, fg_color=COLORS["card"], corner_radius=8)
+        row.grid(row=index, column=0, pady=3, sticky="ew")
+        row.grid_columnconfigure(1, weight=1)
+        var = self.file_export_vars.setdefault(path, tk.BooleanVar(value=False))
+        checkbox = ctk.CTkCheckBox(
+            row,
+            text="",
+            variable=var,
+            command=self._refresh_actions,
+            width=22,
+            checkbox_width=16,
+            checkbox_height=16,
+            border_color=COLORS["muted"],
+            fg_color=COLORS["file_selected"],
+            hover_color=COLORS["file_selected_hover"],
+            checkmark_color=COLORS["file_selected_text"],
+            text_color=COLORS["text"],
+        )
+        checkbox.grid(row=0, column=0, padx=(8, 2), pady=4, sticky="w")
+        button = ctk.CTkButton(
+            row,
+            text=path.name,
+            command=lambda item=path: self._select_file(item),
+            height=34,
+            anchor="w",
+            corner_radius=6,
+            fg_color="transparent",
+            hover_color=COLORS["panel_hover"],
+            text_color=COLORS["text"],
+            font=font(12),
+        )
+        button.grid(row=0, column=1, padx=(0, 2), pady=2, sticky="ew")
+        copy_button = ctk.CTkButton(
+            row,
+            text="Copy",
+            command=lambda item=path: self._copy_file_settings(item),
+            width=48,
+            height=30,
+            corner_radius=RADIUS["button"],
+            fg_color=COLORS["card"],
+            hover_color=COLORS["panel_hover"],
+            border_width=1,
+            border_color=COLORS["border"],
+            text_color=COLORS["text"],
+            font=font(11, "bold"),
+        )
+        copy_button.grid(row=0, column=2, padx=(0, 2), pady=2)
+        paste_button = ctk.CTkButton(
+            row,
+            text="Import",
+            command=lambda item=path: self._paste_file_settings(item),
+            width=56,
+            height=30,
+            corner_radius=RADIUS["button"],
+            fg_color=COLORS["card"],
+            hover_color=COLORS["panel_hover"],
+            border_width=1,
+            border_color=COLORS["border"],
+            text_color=COLORS["text"],
+            font=font(11, "bold"),
+        )
+        paste_button.grid(row=0, column=3, padx=(0, 6), pady=2)
+        self.file_rows[path] = row
+        self.file_buttons[path] = button
+        self.file_copy_buttons[path] = copy_button
+        self.file_paste_buttons[path] = paste_button
 
     def _select_file(self, path: Path) -> None:
         self._commit_pending_history()
@@ -433,6 +515,49 @@ class RawEditorApp(ctk.CTk):
         self._sync_controls_from_settings()
         self._refresh_file_selection()
         self._schedule_preview(immediate=True)
+
+    def _move_active_file(self, direction: int, event: tk.Event | None = None) -> str | None:
+        if self._event_targets_text_entry(event) or not self.selected_files or self.active_file is None:
+            return None
+
+        try:
+            current_index = self.selected_files.index(self.active_file)
+        except ValueError:
+            current_index = 0
+
+        next_index = min(len(self.selected_files) - 1, max(0, current_index + direction))
+        if next_index != current_index:
+            self._select_file(self.selected_files[next_index])
+        return "break"
+
+    def _select_active_file_for_export(self, event: tk.Event | None = None) -> str | None:
+        if self._event_targets_text_entry(event) or self.active_file is None:
+            return None
+
+        export_var = self.file_export_vars.get(self.active_file)
+        if export_var is None:
+            export_var = tk.BooleanVar(value=False)
+            self.file_export_vars[self.active_file] = export_var
+
+        if not export_var.get():
+            export_var.set(True)
+            self._write_status(f"Selected {self.active_file.name} for export.")
+        else:
+            self._write_status(f"{self.active_file.name} is already selected for export.")
+        self._refresh_actions()
+        return "break"
+
+    @staticmethod
+    def _event_targets_text_entry(event: tk.Event | None) -> bool:
+        if event is None:
+            return False
+        widget = getattr(event, "widget", None)
+        if widget is None:
+            return False
+        try:
+            return widget.winfo_class() in {"Entry", "TEntry"}
+        except tk.TclError:
+            return False
 
     def _refresh_file_selection(self) -> None:
         for path, row in self.file_rows.items():
@@ -525,6 +650,8 @@ class RawEditorApp(ctk.CTk):
 
         new_settings = history.current.with_change(**{key: value})
         history.replace_current(new_settings)
+        if self.active_file is not None:
+            self._invalidate_preview_path(self.active_file, kind="edited")
         if key in self.slider_widgets and isinstance(value, float):
             self.slider_widgets[key].set(value)
             self.entry_vars[key].set(format_value(value))
@@ -590,6 +717,8 @@ class RawEditorApp(ctk.CTk):
             return
         self._commit_pending_history()
         history.commit(EditSettings())
+        if self.active_file is not None:
+            self._invalidate_preview_path(self.active_file, kind="edited")
         self._sync_controls_from_settings()
         self._schedule_preview(immediate=True)
         self._refresh_actions()
@@ -598,6 +727,7 @@ class RawEditorApp(ctk.CTk):
         self._commit_pending_history()
         for path in self.selected_files:
             self.histories.setdefault(path, EditHistory()).commit(EditSettings())
+            self._invalidate_preview_path(path, kind="edited")
         self.clipboard_settings = None
         self.clipboard_source_file = None
         self._sync_controls_from_settings()
@@ -621,6 +751,7 @@ class RawEditorApp(ctk.CTk):
         history = self._get_history(path)
         if history is not None:
             history.commit(self.clipboard_settings)
+        self._invalidate_preview_path(path, kind="edited")
         if path == self.active_file:
             self._sync_controls_from_settings()
             self._schedule_preview(immediate=True)
@@ -639,6 +770,7 @@ class RawEditorApp(ctk.CTk):
         for path in files_to_remove:
             self.histories.pop(path, None)
             self.file_export_vars.pop(path, None)
+            self._invalidate_preview_path(path)
         if self.clipboard_source_file in remove_set:
             self.clipboard_source_file = None
         if self._settings_are_default(self.clipboard_settings):
@@ -693,35 +825,46 @@ class RawEditorApp(ctk.CTk):
         path = self.active_file
         settings = self._get_settings()
         compare_enabled = self.compare_enabled
-        preview_size = (PREVIEW_SIZE[0] // 2 - 40, PREVIEW_SIZE[1]) if compare_enabled else PREVIEW_SIZE
+        preview_size = self._preview_size(compare_enabled)
         self.preview_generation += 1
         generation = self.preview_generation
-        if self.current_preview_path != path:
-            self._show_preview_message("Rendering preview...")
+        self.preview_service.cancel_generations_before(generation)
 
-        def worker() -> None:
-            try:
-                edited = render_preview(path, settings, preview_size).image
-                original = None
-                if compare_enabled:
-                    original = render_preview(path, EditSettings(), preview_size).image
-                self.preview_queue.put((generation, path, edited, original, None))
-            except Exception as exc:  # noqa: BLE001 - surface preview errors in the UI.
-                self.preview_queue.put((generation, path, Image.new("RGB", (1, 1)), None, str(exc)))
+        edited_key = self._preview_cache_key(path, settings, preview_size, "edited")
+        original_key = self._preview_cache_key(path, EditSettings(), preview_size, "original")
+        edited = self.preview_service.get(edited_key)
+        original = self.preview_service.get(original_key) if compare_enabled else None
 
-        Thread(target=worker, daemon=True).start()
+        if edited is not None and (not compare_enabled or original is not None):
+            if compare_enabled and original is not None:
+                self._show_compare(original, edited, path)
+            else:
+                self._show_single_preview(edited, path)
+            self._write_status(f"Preview ready: {path.name}")
+            self._warm_nearby_previews(generation)
+            return
+
+        if edited is not None and compare_enabled:
+            self._show_single_preview(edited, path)
+        elif self.current_preview_image is None:
+            self._show_preview_message(f"Rendering {path.name}...")
+        else:
+            self._write_status(f"Rendering {path.name}...")
+
+        if edited is None:
+            self.preview_service.submit(edited_key, generation, priority=0)
+        if compare_enabled and original is None:
+            self.preview_service.submit(original_key, generation, priority=1)
+        elif not compare_enabled:
+            self.preview_service.submit(original_key, generation, priority=40)
+        self._warm_nearby_previews(generation)
 
     def _process_queues(self) -> None:
         try:
             while True:
-                generation, path, edited, original, error = self.preview_queue.get_nowait()
-                if generation == self.preview_generation and path == self.active_file:
-                    if error:
-                        self._show_preview_message(f"Preview failed: {error}")
-                    elif self.compare_enabled and original is not None:
-                        self._show_compare(original, edited, path)
-                    else:
-                        self._show_single_preview(edited, path)
+                result = self.preview_queue.get_nowait()
+                if result.generation == self.preview_generation and result.path == self.active_file:
+                    self._handle_preview_result(result)
         except Empty:
             pass
 
@@ -738,6 +881,56 @@ class RawEditorApp(ctk.CTk):
             pass
 
         self.after(100, self._process_queues)
+
+    def _handle_preview_result(self, result: PreviewRenderResult) -> None:
+        if result.error:
+            self._show_preview_message(f"Preview failed: {result.error}")
+            return
+
+        path = result.path
+        settings = self._get_settings()
+        preview_size = self._preview_size(self.compare_enabled)
+        edited_key = self._preview_cache_key(path, settings, preview_size, "edited")
+        original_key = self._preview_cache_key(path, EditSettings(), preview_size, "original")
+        edited = self.preview_service.get(edited_key)
+        original = self.preview_service.get(original_key) if self.compare_enabled else None
+
+        if edited is None:
+            return
+        if self.compare_enabled:
+            if original is None:
+                return
+            self._show_compare(original, edited, path)
+        else:
+            self._show_single_preview(edited, path)
+        self._write_status(f"Preview ready: {path.name}")
+
+    def _preview_size(self, compare_enabled: bool) -> tuple[int, int]:
+        return (PREVIEW_SIZE[0] // 2 - 40, PREVIEW_SIZE[1]) if compare_enabled else PREVIEW_SIZE
+
+    def _preview_cache_key(
+        self,
+        path: Path,
+        settings: EditSettings,
+        preview_size: tuple[int, int],
+        kind: PreviewKind,
+    ) -> PreviewCacheKey:
+        return PreviewCacheKey(Path(path), settings, preview_size, kind)
+
+    def _invalidate_preview_path(self, path: Path, kind: PreviewKind | None = None) -> None:
+        preview_service = self.__dict__.get("preview_service")
+        if preview_service is not None:
+            preview_service.invalidate_path(path, kind=kind)
+
+    def _warm_nearby_previews(self, generation: int) -> None:
+        if self.active_file is None:
+            return
+
+        preview_size = self._preview_size(self.compare_enabled)
+        for distance, path in enumerate(preview_warm_window(self.selected_files, self.active_file), start=1):
+            settings = self._get_file_settings(path)
+            key = self._preview_cache_key(path, settings, preview_size, "edited")
+            self.preview_service.submit(key, generation, priority=20 + distance)
 
     def _clear_preview_area(self) -> None:
         for child in self.preview_area.winfo_children():
@@ -1108,6 +1301,10 @@ class RawEditorApp(ctk.CTk):
 
     def _get_checked_files(self) -> list[Path]:
         return [path for path in self.selected_files if self.file_export_vars.get(path) and self.file_export_vars[path].get()]
+
+    def _on_close(self) -> None:
+        self.preview_service.shutdown()
+        self.destroy()
 
 
 def main() -> None:
